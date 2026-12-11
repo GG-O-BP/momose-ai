@@ -1,5 +1,6 @@
 import errno
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 
@@ -144,6 +146,37 @@ class Cli(unittest.TestCase):
     def terminal(self, *args, case="pwd", bash_integration=False):
         return Terminal(self, args, case, bash_integration)
 
+    def local_server(self, respond):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers.get("Authorization"), request))
+                status, response = respond(len(requests) - 1)
+                if response is None:
+                    return
+                body = json.dumps(response).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+
+        def start():
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+
+        return f"http://127.0.0.1:{server.server_port}/v1", requests, start
+
     def test_parser_and_existing_commands(self):
         self.assertIn("Hello, world!", self.invoke("hello").stdout)
         self.assertIn("Hello, Rust!", self.invoke("hello", "Rust").stdout)
@@ -200,6 +233,91 @@ class Cli(unittest.TestCase):
         (self.bin / "grok").unlink()
         result = self.invoke("auth", "login", "grok", code=1)
         self.assertIn("grok: install the official grok CLI", result.stderr)
+
+    def test_default_provider_can_be_changed_without_authentication(self):
+        self.assertEqual(self.invoke("default").stdout, "No default provider is set\n")
+        for provider in ("gpt", "local", "grok"):
+            self.assertEqual(self.invoke("default", provider).stdout, provider + "\n")
+            self.assertEqual(self.invoke("default").stdout, provider + "\n")
+        self.assertEqual(self.default.read_text(), "grok\n")
+        self.assertEqual(self.log(), [])
+        self.assertIn("Usage: ai", self.invoke("default", "unknown", code=2).stderr)
+        self.assertIn("Usage: ai", self.invoke("auth", "login", "local", code=2).stderr)
+        result = self.invoke("--provider", "local", "-g", "test", code=1)
+        self.assertIn("Use -p with the local provider", result.stderr)
+        terminal = self.terminal("-p", "use the selected default", case="immediate")
+        terminal.finish()
+        self.assertIn(["grok", "prompt", "use the selected default"], self.log())
+
+    def test_local_model_receives_question_and_shell_results(self):
+        def tool(call_id, name, args):
+            return {"id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}
+
+        messages = [
+            {"tool_calls": [tool("ask", "ask_user", {"question": "진행할까요?", "options": ["A", "B"]})],
+             "content": None, "reasoning": "Ask before running the command."},
+            {"tool_calls": [tool("shell", "run_shell", {"command": "pwd"})], "content": None},
+            {"content": "LOCAL_MODEL_FINISHED"},
+        ]
+
+        def respond(index):
+            message = messages[index]
+            return 200, {"choices": [{"message": message,
+                                      "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}]}
+
+        url, requests, serve = self.local_server(respond)
+        self.invoke("default", "local")
+        self.default.with_name("local.json").write_text(json.dumps({"base_url": url + "/", "model": "saved"}))
+        self.env["MOMOSE_AI_LOCAL_API_KEY"] = "test-token"
+        terminal = self.terminal("--model", "selected", "-p", TEXT)
+        serve()
+        after = terminal.wait(AGENT_INPUT)
+        self.assertIn("진행할까요?".encode(), terminal.output)
+        terminal.send(b"2\r")
+        terminal.wait(terminal.shell_prompt() + b"pwd\r\n", after=after)
+        terminal.finish()
+        self.assertIn(b"LOCAL_MODEL_FINISHED", terminal.output)
+        self.assertEqual(len(requests), 3)
+        for path, authorization, request in requests:
+            self.assertEqual(path, "/v1/chat/completions")
+            self.assertEqual(authorization, "Bearer test-token")
+            self.assertEqual(request["model"], "selected")
+            self.assertEqual(request["messages"][1], {"role": "user", "content": TEXT})
+            self.assertEqual([entry["function"]["name"] for entry in request["tools"]],
+                             ["run_shell", "ask_user"])
+        ask_result = requests[1][2]["messages"][-1]
+        self.assertEqual(ask_result["tool_call_id"], "ask")
+        self.assertEqual(json.loads(ask_result["content"]), {"answer": "B"})
+        self.assertEqual(requests[1][2]["messages"][-2]["reasoning"], messages[0]["reasoning"])
+        shell_result = requests[2][2]["messages"][-1]
+        self.assertEqual(shell_result["tool_call_id"], "shell")
+        self.assertEqual(json.loads(shell_result["content"]),
+                         {"exit_status": 0, "output": str(terminal.directory) + "\n"})
+
+    def test_local_cancellation_while_waiting_for_http(self):
+        started, release = threading.Event(), threading.Event()
+
+        def respond(_index):
+            started.set()
+            release.wait(9)
+            return 200, None
+
+        url, _, serve = self.local_server(respond)
+        terminal = self.terminal("--provider", "local", "--base-url", url, "--model", "test", "-p", "wait")
+        serve()
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(8))
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        self.assertIn(b"[ai] Cancelled", terminal.output)
+
+    def test_local_reports_server_errors(self):
+        url, _, serve = self.local_server(lambda _: (404, {"error": {"message": "Model not found"}}))
+        terminal = self.terminal("--provider", "local", "--base-url", url, "--model", "unknown", "-p", "test")
+        serve()
+        terminal.finish(1)
+        self.assertIn(b"404 Not Found: Model not found", terminal.output)
 
     def test_four_provider_prompts_and_goals_preserve_text(self):
         for provider in PROVIDERS:

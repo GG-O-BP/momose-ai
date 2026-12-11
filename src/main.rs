@@ -12,10 +12,13 @@ use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 use bpaf::{Args, OptionParser, Parser, construct, long, positional, pure, short};
+use config::LocalOptions;
 use provider::{Auth, Mode, Provider};
 
 const USAGE: &str = "Usage: ai [--provider PROVIDER] (-p PROMPT | -g GOAL)
+       ai [--provider local] [--base-url URL] [--model MODEL] -p PROMPT
        ai auth (login | logout) PROVIDER
+       ai default [PROVIDER]
        ai shell-init
        ai hello [NAME]
        ai help [COMMAND]
@@ -25,8 +28,9 @@ enum Command {
     Hello { name: String },
     Help { command: Option<String> },
     Auth(Auth, Provider),
+    Default(Option<Provider>),
     ShellInit,
-    Run(Option<Provider>, Mode),
+    Run(Option<Provider>, Mode, LocalOptions),
 }
 
 fn cli() -> OptionParser<Command> {
@@ -41,8 +45,13 @@ fn cli() -> OptionParser<Command> {
 
     let command = positional::<String>("COMMAND")
         .guard(
-            |command| matches!(command.as_str(), "hello" | "help" | "auth" | "shell-init"),
-            "Expected 'hello', 'help', 'auth' or 'shell-init'",
+            |command| {
+                matches!(
+                    command.as_str(),
+                    "hello" | "help" | "auth" | "default" | "shell-init"
+                )
+            },
+            "Expected 'hello', 'help', 'auth', 'default' or 'shell-init'",
         )
         .optional();
     let help = construct!(Command::Help { command })
@@ -50,8 +59,14 @@ fn cli() -> OptionParser<Command> {
         .descr("Print help for the CLI or a command")
         .command("help");
 
-    let account =
-        || positional::<Provider>("PROVIDER").help("Provider (gpt, claude, gemini, grok)");
+    let account = || {
+        positional::<Provider>("PROVIDER")
+            .help("Provider (gpt, claude, gemini, grok)")
+            .guard(
+                |provider| *provider != Provider::Local,
+                "Local sessions do not use ai auth",
+            )
+    };
     let login = account()
         .map(|provider| Command::Auth(Auth::Login, provider))
         .to_options()
@@ -66,6 +81,13 @@ fn cli() -> OptionParser<Command> {
         .to_options()
         .descr("Manage provider subscriptions")
         .command("auth");
+    let default = positional::<Provider>("PROVIDER")
+        .help("Provider (gpt, claude, gemini, grok, local)")
+        .optional()
+        .map(Command::Default)
+        .to_options()
+        .descr("Show or change the default provider")
+        .command("default");
     let shell_init = pure(())
         .map(|()| Command::ShellInit)
         .to_options()
@@ -73,9 +95,18 @@ fn cli() -> OptionParser<Command> {
         .command("shell-init");
 
     let provider = long("provider")
-        .help("Provider (gpt, claude, gemini, grok)")
+        .help("Provider (gpt, claude, gemini, grok, local)")
         .argument::<Provider>("PROVIDER")
         .optional();
+    let base_url = long("base-url")
+        .help("OpenAI-compatible API base URL for the local provider")
+        .argument::<String>("URL")
+        .optional();
+    let model = long("model")
+        .help("Model name for the local provider")
+        .argument::<String>("MODEL")
+        .optional();
+    let local = construct!(LocalOptions { base_url, model });
     let prompt = short('p')
         .long("prompt")
         .help("Start an interactive prompt")
@@ -92,9 +123,9 @@ fn cli() -> OptionParser<Command> {
         .guard(|text| !text.trim().is_empty(), "The goal must not be empty")
         .map(Mode::Goal);
     let mode = construct!([prompt, goal]);
-    let run = construct!(Command::Run(provider, mode));
+    let run = construct!(Command::Run(provider, mode, local));
 
-    construct!([hello, help, auth, shell_init, run])
+    construct!([hello, help, auth, default, shell_init, run])
         .to_options()
         .descr(env!("CARGO_PKG_DESCRIPTION"))
         .version(env!("CARGO_PKG_VERSION"))
@@ -137,12 +168,23 @@ fn main() -> ExitCode {
                 println!("{} {}", provider, action.past_tense());
                 Ok(0)
             }),
+            Ok(Command::Default(Some(provider))) => config::set_default(provider).map(|()| {
+                println!("{provider}");
+                0
+            }),
+            Ok(Command::Default(None)) => config::default_provider().map(|provider| {
+                match provider {
+                    Some(provider) => println!("{provider}"),
+                    None => println!("No default provider is set"),
+                }
+                0
+            }),
             Ok(Command::ShellInit) => {
                 print!("{}", shell_integration::BASH_INIT);
                 Ok(0)
             }
-            Ok(Command::Run(provider, mode)) => {
-                config::resolve(provider).and_then(|provider| session::run(provider, mode))
+            Ok(Command::Run(provider, mode, local)) => {
+                config::resolve(provider).and_then(|provider| session::run(provider, mode, local))
             }
             Err(code) => Ok(code),
         },

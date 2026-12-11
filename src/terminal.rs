@@ -312,6 +312,7 @@ impl Shell {
                 .env("INPUTRC", "/dev/null")
                 .env(BASH_PROMPT, prompt)
                 .env_remove(CWD_REPLY)
+                .env_remove(crate::config::LOCAL_API_KEY)
                 .env_remove("PROMPT_COMMAND"),
         )
         .context("Starting the interactive Bash shell")?;

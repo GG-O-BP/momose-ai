@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
-use crate::provider::{Action, Event, Mode, Provider};
+use crate::config::{self, LocalOptions};
+use crate::provider::{Action, Backend, Event, Local, Mode, Provider};
 use crate::shell_integration::{open_reply, reply_directory};
 use crate::terminal::{Shell, ShellEvent, Terminal};
 use crate::tools::{Answers, Bridge, Question, Reply, ShellCommand, ShellResult, Work};
@@ -15,12 +17,33 @@ const SWITCH: u8 = 0x1d;
 const CANCEL: u8 = 0x03;
 const CAPTURE_LIMIT: usize = 64 * 1024;
 
-pub fn run(provider: Provider, mode: Mode) -> Result<u8> {
-    execute(provider, mode).with_context(|| format!("{provider} session failed"))
+pub fn run(provider: Provider, mode: Mode, options: LocalOptions) -> Result<u8> {
+    let start = || match (provider, mode) {
+        (Provider::Local, Mode::Prompt(prompt)) => {
+            let local = Local::new(config::local(options)?)?;
+            execute(provider, false, |cwd, _, events| {
+                local.start(prompt, cwd, events)
+            })
+        }
+        (Provider::Local, Mode::Goal(_)) => bail!("Use -p with the local provider"),
+        (_, mode) => {
+            ensure!(
+                options.base_url.is_none() && options.model.is_none(),
+                "Use --base-url and --model with the local provider"
+            );
+            execute(provider, mode.is_goal(), |cwd, bridge, events| {
+                provider.start_cli(mode, cwd, bridge, events)
+            })
+        }
+    };
+    start().with_context(|| format!("{provider} session failed"))
 }
 
-fn execute(provider: Provider, mode: Mode) -> Result<u8> {
-    let goal = mode.is_goal();
+fn execute(
+    provider: Provider,
+    goal: bool,
+    start: impl FnOnce(&Path, &Bridge, &mpsc::Sender<Event>) -> Result<Backend>,
+) -> Result<u8> {
     let cwd = std::env::current_dir()?;
     let mut cwd_reply = open_reply()?;
     let runtime = tempfile::Builder::new()
@@ -39,13 +62,14 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
     let shell = Shell::spawn(&terminal, runtime.path())?;
     let mut screen = Screen::new(&mut terminal, shell);
     let (send, receive) = mpsc::channel();
-    let (mut process, mut driver) = provider.start(mode, &cwd, &bridge, &send)?;
+    let mut backend = start(&cwd, &bridge, &send)?;
+    let executable = provider.executable().unwrap_or("local model server");
     let startup_deadline = Instant::now() + Duration::from_secs(45);
     let mut completed = false;
     loop {
         if let Some(status) = screen.poll_signals(&mut signals)? {
-            let _ = driver.cancel();
-            let _ = process.finish();
+            let _ = backend.cancel();
+            let _ = backend.finish();
             screen.finish("Cancelled")?;
             return Ok(status);
         }
@@ -56,14 +80,18 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
         {
             screen.terminal.reset_display()?;
             reply_directory(reply, &cwd, &screen.shell.working_directory()?)?;
-            let _ = driver.cancel();
-            let _ = process.finish();
+            let _ = backend.cancel();
+            let _ = backend.finish();
             return Ok(0);
         }
         for event in receive.try_iter().take(128) {
             let action = match event {
-                Event::Message(message) => driver.message(message)?,
+                Event::Message(message) => backend.message(message)?,
                 Event::Work(work) => Action::Work(work),
+                Event::Finished(result) => {
+                    screen.agent_output.push_str(&result?);
+                    Action::Completed
+                }
                 Event::Diagnostic(line) => {
                     screen.diagnostic(&line)?;
                     continue;
@@ -71,10 +99,9 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
                 Event::ReadError(error) => return Err(error).context("Reading the CLI protocol"),
                 Event::Closed if completed => break,
                 Event::Closed => {
-                    process.finish()?;
+                    backend.finish()?;
                     bail!(
-                        "{} exited before completing the {label}. Check sign-in and CLI version.",
-                        provider.executable()
+                        "{executable} exited before completing the {label}. Check sign-in and CLI version."
                     );
                 }
             };
@@ -92,21 +119,21 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
                 Action::Work(work) => screen.work(work)?,
                 Action::Completed => completed = true,
                 Action::Cancelled => {
-                    let _ = process.finish();
+                    let _ = backend.finish();
                     screen.finish("Cancelled")?;
                     return Ok(130);
                 }
             }
         }
-        if let Some(status) = process.exit_status()?
+        if let Some(status) = backend.exit_status()?
             && !status.success()
         {
-            bail!("{} failed ({status})", provider.executable());
+            bail!("{executable} failed ({status})");
         }
 
         if screen.schedule(!goal)? {
-            let _ = driver.cancel();
-            drop(process);
+            let _ = backend.cancel();
+            drop(backend);
             let status = screen.wait_for_terminal_program(&mut signals)?;
             if let (0, Some(reply)) = (status, &mut cwd_reply) {
                 match screen.shell.working_directory() {
@@ -119,23 +146,20 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
             return Ok(status);
         }
         if completed && screen.is_idle() {
-            process.finish()?;
+            backend.finish()?;
             screen.finish("Completed")?;
             if let Some(reply) = &mut cwd_reply {
                 reply_directory(reply, &cwd, &screen.shell.working_directory()?)?;
             }
             return Ok(0);
         }
-        if !driver.ready() && Instant::now() >= startup_deadline {
-            bail!(
-                "{} did not start the {label}. Check sign-in and CLI version.",
-                provider.executable()
-            );
+        if !backend.ready() && Instant::now() >= startup_deadline {
+            bail!("{executable} did not start the {label}. Check sign-in and CLI version.");
         }
 
         if !screen.read_keys()? {
-            let _ = driver.cancel();
-            let _ = process.finish();
+            let _ = backend.cancel();
+            let _ = backend.finish();
             screen.finish("Cancelled")?;
             return Ok(130);
         }

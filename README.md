@@ -1,12 +1,12 @@
 # momose-ai
 
-`momose-ai`는 Codex, Claude Code, Google Antigravity, Grok Build를 현재 Linux 터미널에서 실행하는 Rust CLI입니다. 실행 파일 이름은 `ai`입니다.
+`momose-ai`는 Codex, Claude Code, Google Antigravity, Grok Build와 로컬 LLM을 현재 Linux 터미널에서 실행하는 Rust CLI입니다. 실행 파일 이름은 `ai`입니다.
 
 `ai`를 호출한 디렉터리에 대화형 Bash를 엽니다. 에이전트가 프롬프트에 실제로 입력하는 명령과 실행 결과를 같은 화면에서 볼 수 있습니다. 에이전트가 질문하면 그 자리에서 답하고, 에이전트가 대화형 프로그램을 열면 같은 화면에서 이어서 조작할 수 있습니다.
 
 ## 설치 및 시작
 
-Linux, Bash 5.1 이상, Rust stable과 Cargo가 필요합니다. 사용할 공급자의 공식 CLI도 설치해 `PATH`에 추가합니다.
+Linux, Bash 5.1 이상, Rust stable과 Cargo가 필요합니다. 클라우드 공급자를 사용할 때는 해당 공식 CLI를 설치해 `PATH`에 추가합니다.
 
 ```sh
 cargo install --locked --git https://github.com/GG-O-BP/momose-ai.git
@@ -19,12 +19,13 @@ ai -p '현재 작업 디렉터리를 출력해'
 
 `source <(command ai shell-init)`를 `~/.bashrc`에 추가하면 새 Bash 세션에서 디렉터리 연동을 사용할 수 있습니다. 연동된 Bash에서 `ai -p '프로젝트 폴더로 이동해'`를 실행하면, 이동 후 그 폴더의 프롬프트에서 바로 입력을 이어갑니다.
 
-| 공급자 | 공식 CLI | 세션 인터페이스 |
+| 공급자 | 실행 환경 | 세션 인터페이스 |
 | --- | --- | --- |
 | `gpt` | [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) · `codex` | App Server, 동적 도구, 스레드 목표 |
 | `claude` | [Claude Code](https://code.claude.com/docs/en/setup) · `claude` | Stream JSON, MCP, `/goal` |
 | `gemini` | [Google Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) · `agy` | ACP, MCP, `/goal` |
 | `grok` | [Grok Build](https://github.com/xai-org/grok-build) · `grok` | ACP, MCP, `/goal` |
+| `local` | [vLLM](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/) 또는 [Ollama](https://docs.ollama.com/api/openai-compatibility) 등 | OpenAI 호환 Chat Completions, 도구 호출 |
 
 ## 사용법
 
@@ -32,15 +33,54 @@ ai -p '현재 작업 디렉터리를 출력해'
 ai -p '현재 디렉터리의 파일 목록을 확인해'
 ai -p '작업 경로를 먼저 물어보고, 답을 받으면 그 경로를 출력해'
 ai --provider gpt --goal '프로젝트의 테스트를 실행하고 결과와 종료 상태를 확인하면 완료야'
+ai default
+ai default gpt
 ai auth logout gpt
 ```
 
 - `-p` 또는 `--prompt`는 에이전트에 첫 작업 지시를 보냅니다.
 - `-g` 또는 `--goal`은 공급자의 목표 기능으로 작업을 시작합니다.
+- `ai default`는 현재 기본 공급자를 표시하고, `ai default <gpt|claude|gemini|grok|local>`은 기본 공급자를 지정합니다.
 - `ai auth login <gpt|claude|gemini|grok>`과 `ai auth logout <gpt|claude|gemini|grok>`은 공식 CLI의 로그인과 로그아웃을 사용합니다. Gemini는 Google 계정으로 로그인하며, 로그아웃 시 Antigravity의 대화형 `/logout`을 사용합니다.
 - `ai --help`는 모든 명령을, `ai --version`은 설치된 버전을 표시합니다. `ai hello`로 실행 파일을 간단히 확인할 수 있습니다.
 
-기본 공급자가 비어 있으면 처음 로그인이 확인된 공급자가 기본값이 됩니다. 실행할 때 `--provider`를 지정하면 해당 실행에서 그 공급자를 사용합니다. 기본 공급자에서 로그아웃하면 기본값이 지워집니다. `ai`는 선택된 공급자만 `${XDG_CONFIG_HOME:-$HOME/.config}/momose-ai/default-provider`에 저장하고, 각 공식 CLI가 자격 증명을 관리합니다.
+기본 공급자가 비어 있으면 처음 로그인이 확인된 공급자가 기본값이 됩니다. 실행할 때 `--provider`를 지정하면 해당 실행에서 그 공급자를 사용합니다. 기본 공급자에서 로그아웃하면 기본값이 지워집니다. 기본값은 `${XDG_CONFIG_HOME:-$HOME/.config}/momose-ai/default-provider`에 저장되며, 각 공식 CLI가 자격 증명을 관리합니다.
+
+## 로컬 LLM
+
+도구 호출을 지원하는 모델을 OpenAI 호환 Chat Completions 서버에서 실행한 뒤 `local` 공급자로 연결합니다. vLLM을 사용할 때는 모델에 맞는 도구 파서와 자동 도구 선택을 활성화합니다. [vLLM 도구 호출 설정](https://docs.vllm.ai/en/stable/features/tool_calling/)
+
+### 한 번 실행하기
+
+`--base-url`에는 `/v1`까지 포함한 API 주소를, `--model`에는 서버에 등록된 모델 ID를 입력합니다. 아래 예시는 같은 머신의 vLLM이 `qwen4-35b-a3b`를 제공하는 경우입니다.
+
+```sh
+ai --provider local --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b \
+  -p 'pwd를 실행하고 현재 경로를 알려줘'
+```
+
+로컬 세션은 `-p`로 시작합니다. 서버가 Bearer 인증을 요구하면 `MOMOSE_AI_LOCAL_API_KEY` 환경변수에 키를 설정합니다.
+
+### 연결 설정 저장하기
+
+`${XDG_CONFIG_HOME:-$HOME/.config}/momose-ai/local.json`에 서버 주소와 모델을 저장하면 매번 옵션을 입력할 필요가 없습니다.
+
+```json
+{
+  "base_url": "http://127.0.0.1:8000/v1",
+  "model": "qwen4-35b-a3b"
+}
+```
+
+`--base-url`과 `--model`을 지정하면 해당 실행에는 옵션 값이 우선합니다. 주소를 따로 설정하지 않으면 Ollama 기본 주소인 `http://127.0.0.1:11434/v1`을 사용합니다.
+
+```sh
+ai --provider local -p 'pwd를 실행하고 현재 경로를 알려줘'
+ai default local
+ai -p '현재 작업 디렉터리를 확인해'
+```
+
+`ai default`로 현재 기본 공급자를 확인하고, `ai default gpt`처럼 공급자 이름을 지정해 바꿀 수 있습니다.
 
 ## 터미널 조작
 
@@ -54,7 +94,7 @@ ai auth logout gpt
 
 ## 개발
 
-통합 테스트는 Python 3, Bash, Linux PTY와 공급자 테스트 대역을 사용합니다. 네 공급자의 인증 및 세션 연결, 명령과 질문의 입력 경로, 취소 후 터미널 복구를 검사합니다.
+통합 테스트는 Python 3, Bash, Linux PTY와 공급자 테스트 대역을 사용합니다. 공급자의 인증 및 세션 연결, 기본 공급자 변경, 명령과 질문의 입력 경로, 취소 후 터미널 복구를 검사합니다.
 
 ```sh
 cargo fmt --all --check

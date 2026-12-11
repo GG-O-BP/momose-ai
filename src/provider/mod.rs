@@ -3,6 +3,7 @@ mod acp_form;
 mod claude;
 mod codex;
 mod gemini_auth;
+mod local;
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader};
@@ -19,12 +20,15 @@ use crate::shell_integration::{BASH_PROMPT, CWD_REPLY};
 use crate::terminal::SessionChild;
 use crate::tools::{Bridge, Work, write_json};
 
+pub use local::Local;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Gpt,
     Claude,
     Gemini,
     Grok,
+    Local,
 }
 
 impl FromStr for Provider {
@@ -36,7 +40,8 @@ impl FromStr for Provider {
             "claude" => Ok(Self::Claude),
             "gemini" => Ok(Self::Gemini),
             "grok" => Ok(Self::Grok),
-            _ => Err("Expected gpt, claude, gemini or grok"),
+            "local" => Ok(Self::Local),
+            _ => Err("Expected gpt, claude, gemini, grok or local"),
         }
     }
 }
@@ -48,6 +53,7 @@ impl fmt::Display for Provider {
             Self::Claude => "claude",
             Self::Gemini => "gemini",
             Self::Grok => "grok",
+            Self::Local => "local",
         })
     }
 }
@@ -93,23 +99,22 @@ impl Mode {
 }
 
 impl Provider {
-    pub fn executable(self) -> &'static str {
+    pub fn executable(self) -> Option<&'static str> {
         match self {
-            Self::Gpt => "codex",
-            Self::Claude => "claude",
-            Self::Gemini => "agy",
-            Self::Grok => "grok",
+            Self::Gpt => Some("codex"),
+            Self::Claude => Some("claude"),
+            Self::Gemini => Some("agy"),
+            Self::Grok => Some("grok"),
+            Self::Local => None,
         }
     }
 
     fn launch_error(self, error: io::Error) -> anyhow::Error {
+        let executable = self.executable().expect("CLI provider");
         if error.kind() == io::ErrorKind::NotFound {
-            anyhow::anyhow!(
-                "{self}: install the official {} CLI and add it to PATH",
-                self.executable()
-            )
+            anyhow::anyhow!("{self}: install the official {executable} CLI and add it to PATH")
         } else {
-            anyhow::anyhow!("{self}: could not start {}: {error}", self.executable())
+            anyhow::anyhow!("{self}: could not start {executable}: {error}")
         }
     }
 
@@ -117,7 +122,10 @@ impl Provider {
         if matches!((self, action), (Self::Gemini, Auth::Logout)) {
             return gemini_auth::logout().context("gemini: logout failed");
         }
-        let mut process = Command::new(self.executable());
+        let executable = self
+            .executable()
+            .context("Local sessions do not use ai auth")?;
+        let mut process = Command::new(executable);
         match (self, action) {
             (Self::Claude, _) => {
                 process.args(["auth", action.verb()]);
@@ -129,9 +137,8 @@ impl Provider {
         let status = process.status().map_err(|e| self.launch_error(e))?;
         ensure!(
             status.success(),
-            "{self}: {} failed ({status}). Check the account or update the official {} CLI.",
-            action.verb(),
-            self.executable()
+            "{self}: {} failed ({status}). Check the account or update the official {executable} CLI.",
+            action.verb()
         );
         if self == Self::Gemini {
             ensure!(
@@ -144,9 +151,9 @@ impl Provider {
             let confirmation: &[&str] = match self {
                 Self::Gpt => &["login", "status"],
                 Self::Claude => &["auth", "status", "--json"],
-                Self::Gemini | Self::Grok => unreachable!(),
+                Self::Gemini | Self::Grok | Self::Local => unreachable!(),
             };
-            let check = Command::new(self.executable())
+            let check = Command::new(executable)
                 .args(confirmation)
                 .stdin(Stdio::null())
                 .output()
@@ -163,22 +170,22 @@ impl Provider {
             };
             ensure!(
                 signed_in == Some(matches!(action, Auth::Login)),
-                "{self}: the official CLI did not confirm {}. Check the account or update {}.",
-                action.verb(),
-                self.executable()
+                "{self}: the official CLI did not confirm {}. Check the account or update {executable}.",
+                action.verb()
             );
         }
         Ok(())
     }
 
-    pub fn start(
+    pub fn start_cli(
         self,
         mode: Mode,
         cwd: &Path,
         bridge: &Bridge,
         events: &Sender<Event>,
-    ) -> Result<(Connection, Box<dyn Driver>)> {
-        let mut command = Command::new(self.executable());
+    ) -> Result<Backend> {
+        let executable = self.executable().context("The local provider uses HTTP")?;
+        let mut command = Command::new(executable);
         match self {
             Self::Gpt => {
                 command.args(["app-server", "--disable", "shell_tool"]);
@@ -193,6 +200,7 @@ impl Provider {
             Self::Grok => {
                 command.args(["agent", "--no-leader", "stdio"]);
             }
+            Self::Local => unreachable!(),
         }
         command
             .current_dir(cwd)
@@ -207,14 +215,16 @@ impl Provider {
             Self::Gemini | Self::Grok => {
                 Box::new(acp::Acp::start(writer, self, cwd, mode, bridge)?)
             }
+            Self::Local => unreachable!(),
         };
-        Ok((connection, driver))
+        Ok(Backend::Cli { connection, driver })
     }
 }
 
 pub enum Event {
     Message(Value),
     Work(Work),
+    Finished(Result<String>),
     Diagnostic(String),
     ReadError(io::Error),
     Closed,
@@ -233,6 +243,51 @@ pub trait Driver {
     fn ready(&self) -> bool;
     fn cancel(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+pub enum Backend {
+    Cli {
+        connection: Connection,
+        driver: Box<dyn Driver>,
+    },
+    Local,
+}
+
+impl Backend {
+    pub fn message(&mut self, message: Value) -> Result<Action> {
+        match self {
+            Self::Cli { driver, .. } => driver.message(message),
+            Self::Local => bail!("Unexpected CLI message in a local session"),
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        match self {
+            Self::Cli { driver, .. } => driver.ready(),
+            Self::Local => true,
+        }
+    }
+
+    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Cli { connection, .. } => connection.exit_status(),
+            Self::Local => Ok(None),
+        }
+    }
+
+    pub fn cancel(&self) -> Result<()> {
+        match self {
+            Self::Cli { driver, .. } => driver.cancel(),
+            Self::Local => Ok(()),
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Cli { connection, .. } => connection.finish(),
+            Self::Local => Ok(()),
+        }
     }
 }
 
