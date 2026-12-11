@@ -14,6 +14,9 @@ pub const GUIDANCE: &str = concat!(
     "Use run_shell for every shell command in the user's live Bash terminal. ",
     "Launch interactive programs as foreground commands so the user can type in them. ",
     "The shell is persistent, so its directory and environment carry over. ",
+    "When the user's prompt only asks to move to a directory, locate it if needed, then ",
+    "enter only the cd command with return_to_shell set to true. The Bash prompt shows ",
+    "the new directory and the user resumes typing there immediately. ",
     "When you need a decision or information from the user, or are asked to ask a question ",
     "first, call ask_user with the question and any choices. Wait for the answer before ",
     "doing dependent work and then continue the same task. Use final text for answers the ",
@@ -89,8 +92,13 @@ pub struct ShellResult {
     pub output: String,
 }
 
+pub struct ShellCommand {
+    pub text: String,
+    pub return_to_shell: bool,
+}
+
 pub enum Work {
-    Shell(String, Reply<ShellResult>),
+    Shell(ShellCommand, Reply<ShellResult>),
     Ask(Vec<Question>, Reply<Answers>),
 }
 
@@ -101,7 +109,13 @@ pub fn definitions() -> [Value; 2] {
             "description": "Type and run a Bash command in the live terminal. Returns output and exit status.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "command": { "type": "string" } },
+                "properties": {
+                    "command": { "type": "string" },
+                    "return_to_shell": {
+                        "type": "boolean",
+                        "description": "For a prompt that only asks to change directory, run only cd and set this to true to return control to the calling Bash on success."
+                    }
+                },
                 "required": ["command"],
                 "additionalProperties": false
             }
@@ -133,7 +147,10 @@ pub fn call(name: &str, args: &Value, reply: Reply<ToolReply>) -> Result<Option<
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
             {
                 return Ok(Some(Work::Shell(
-                    command.into(),
+                    ShellCommand {
+                        text: command.into(),
+                        return_to_shell: args["return_to_shell"] == true,
+                    },
                     Box::new(move |result| {
                         reply(Ok(
                             json!({"exit_status": result.status, "output": result.output}),

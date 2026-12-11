@@ -26,22 +26,42 @@ AGENT_INPUT = "Input → agent answer".encode()
 SHELL_INPUT = "Input → shell".encode()
 SWITCH = b"\x1d"
 SHELL_PREFIX = f"{pwd.getpwuid(os.getuid()).pw_name}@{socket.gethostname().split('.')[0]}:"
+COLORED_PS1 = r"outer:\[\e[38;5;39m\]\w\[\e[0m\]> "
+
+
+def bash_directory(directory):
+    try:
+        return Path("~") / directory.relative_to(Path.home())
+    except ValueError:
+        return directory
+
+
+def colored_prompt(directory):
+    return f"outer:\x1b[38;5;39m{bash_directory(directory)}\x1b[0m> ".encode()
 
 
 class Terminal:
-    def __init__(self, suite, args, case):
+    def __init__(self, suite, args, case, bash_integration=False):
         self.directory = suite.root / "workspace"
         self.directory.mkdir(exist_ok=True)
         (self.directory / "subdir").mkdir(exist_ok=True)
+        if bash_integration:
+            (self.directory / "target ' directory").mkdir(exist_ok=True)
         if case == "interactive-codex":
             (self.directory / "ocr").mkdir(exist_ok=True)
         script = self.directory / "invoke"
-        script.write_text(
-            'before=$(stty -g)\n' + shlex.join([AI, *args]) + '\nrc=$?\n'
-            'if test "$before" = "$(stty -g)"; then printf "TTY_RESTORED=%s\\n" "$rc"; fi\n'
-        )
+        setup = 'before=$(stty -g)\n'
+        done = 'if test "$before" = "$(stty -g)"; then printf "TTY_RESTORED=%s\\n" "$rc"; fi\n'
+        executable = AI
+        if bash_integration:
+            executable = "ai"
+            setup += 'export -n PS1\nsource <(command ai shell-init)\noriginal_bash=$BASHPID\n'
+            done += 'if test "$original_bash" = "$BASHPID"; then printf "SAME_BASH=%s\\n" "$PWD"; fi\n'
+        script.write_text(setup + shlex.join([executable, *args]) + '\nrc=$?\n' + done)
         env = dict(suite.env, MOMOSE_TEST_CASE=case, TERM="xterm-256color",
-                   PS1="outer> ", INPUTRC="/dev/null", HISTFILE="/dev/null")
+                   PS1=COLORED_PS1 if bash_integration else "outer> ",
+                   INPUTRC="/dev/null", HISTFILE="/dev/null")
+        self.outer_prefix = b"outer:" if bash_integration else b"outer> "
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(self.directory)
@@ -49,19 +69,15 @@ class Terminal:
         suite.addCleanup(self.close)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 150, 0, 0))
         self.output = bytearray()
-        self.wait(b"outer> ")
+        self.wait(colored_prompt(self.directory) if bash_integration else self.outer_prefix)
         self.send(b". ./invoke\r")
 
     def send(self, keys):
         os.write(self.fd, keys)
 
     def shell_prompt(self):
-        try:
-            directory = Path("~") / self.directory.relative_to(Path.home())
-        except ValueError:
-            directory = self.directory
         sigil = "#" if os.geteuid() == 0 else "$"
-        return f"{SHELL_PREFIX}{directory}{sigil} ".encode()
+        return f"{SHELL_PREFIX}{bash_directory(self.directory)}{sigil} ".encode()
 
     def read(self, seconds):
         if not select.select([self.fd], [], [], seconds)[0]:
@@ -86,7 +102,7 @@ class Terminal:
 
     def finish(self, code=0):
         restored = self.wait(f"TTY_RESTORED={code}\r\n".encode())
-        self.wait(b"outer> ", after=restored)
+        self.wait(self.outer_prefix, after=restored)
 
     def close(self):
         if self.fd is None:
@@ -109,6 +125,7 @@ class Cli(unittest.TestCase):
         self.bin.mkdir()
         for executable in ("codex", "claude", "agy", "grok"):
             (self.bin / executable).symlink_to(FAKE)
+        (self.bin / "ai").symlink_to(AI)
         self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin",
                         XDG_CONFIG_HOME=str(self.root / "config"),
                         MOMOSE_TEST_STATE=str(self.root))
@@ -124,8 +141,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(process.returncode, code, (process.stdout, process.stderr))
         return process
 
-    def terminal(self, *args, case="pwd"):
-        return Terminal(self, args, case)
+    def terminal(self, *args, case="pwd", bash_integration=False):
+        return Terminal(self, args, case, bash_integration)
 
     def test_parser_and_existing_commands(self):
         self.assertIn("Hello, world!", self.invoke("hello").stdout)
@@ -133,6 +150,7 @@ class Cli(unittest.TestCase):
         self.assertIn("Usage: ai hello", self.invoke("help", "hello").stdout)
         self.assertIn("login", self.invoke("auth", "--help").stdout)
         self.assertIn("--prompt", self.invoke("--help").stdout)
+        self.assertIn("builtin cd", self.invoke("shell-init").stdout)
         self.assertIn("0.1.0", self.invoke("--version").stdout)
         for args in [
             (), ("-p",), ("-g", " "), ("--prompt", ""), ("-p", "one", "--goal", "two"),
@@ -232,6 +250,34 @@ class Cli(unittest.TestCase):
         terminal.finish()
         self.assertIn(b"\r\nTEXT_REPLY\r\n", terminal.output)
         self.assertNotIn(terminal.shell_prompt() + b"TEXT_REPLY", terminal.output)
+
+    def test_navigation_returns_directly_to_the_calling_bash_in_the_new_directory(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "새 폴더로 이동해",
+                                 case="navigate", bash_integration=True)
+        target = terminal.directory / "target ' directory"
+        terminal.wait(f"SAME_BASH={target}\r\n".encode())
+        terminal.finish()
+        self.assertIn(colored_prompt(terminal.directory) + b"cd -- ", terminal.output)
+        terminal.wait(colored_prompt(target))
+        for message in (b"[ai] gpt prompt", b"[ai] Completed", "이동했습니다".encode()):
+            self.assertNotIn(message, terminal.output)
+        self.assertIn(["gpt", "navigation", "turn/interrupt"], self.log())
+
+    def test_normal_shell_tasks_keep_their_text_and_final_directory(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "move and answer", case="generic-cd",
+                                 bash_integration=True)
+        target = terminal.directory / "subdir"
+        terminal.wait(f"SAME_BASH={target}\r\n".encode())
+        terminal.finish()
+        self.assertIn(b"\r\nTEXT_REPLY\r\n", terminal.output)
+
+    def test_cancellation_preserves_the_calling_directory(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "move and wait", case="cancel-after-cd",
+                                 bash_integration=True)
+        terminal.wait(b"\rWAITING_IN_SUBDIR\r\n")
+        terminal.send(b"\x03")
+        terminal.wait(f"SAME_BASH={terminal.directory}\r\n".encode())
+        terminal.finish(130)
 
     def test_native_gemini_choices_and_free_text(self):
         for reply, expected in [(b"2", {"q1": "2"}), (b"/other path", {"q1_other": "/other path"})]:

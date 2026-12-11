@@ -15,6 +15,7 @@ use std::thread;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::shell_integration::{BASH_PROMPT, CWD_REPLY};
 use crate::terminal::SessionChild;
 use crate::tools::{Bridge, Work, write_json};
 
@@ -193,7 +194,10 @@ impl Provider {
                 command.args(["agent", "--no-leader", "stdio"]);
             }
         }
-        command.current_dir(cwd);
+        command
+            .current_dir(cwd)
+            .env_remove(BASH_PROMPT)
+            .env_remove(CWD_REPLY);
         let connection =
             Connection::spawn(&mut command, events).map_err(|e| self.launch_error(e))?;
         let writer = connection.writer.clone();

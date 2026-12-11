@@ -4,17 +4,19 @@ compile_error!("momose-ai requires Linux.");
 mod config;
 mod provider;
 mod session;
+mod shell_integration;
 mod terminal;
 mod tools;
 
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
-use bpaf::{Args, OptionParser, Parser, construct, long, positional, short};
+use bpaf::{Args, OptionParser, Parser, construct, long, positional, pure, short};
 use provider::{Auth, Mode, Provider};
 
 const USAGE: &str = "Usage: ai [--provider PROVIDER] (-p PROMPT | -g GOAL)
        ai auth (login | logout) PROVIDER
+       ai shell-init
        ai hello [NAME]
        ai help [COMMAND]
        ai --help | --version";
@@ -23,6 +25,7 @@ enum Command {
     Hello { name: String },
     Help { command: Option<String> },
     Auth(Auth, Provider),
+    ShellInit,
     Run(Option<Provider>, Mode),
 }
 
@@ -38,8 +41,8 @@ fn cli() -> OptionParser<Command> {
 
     let command = positional::<String>("COMMAND")
         .guard(
-            |command| matches!(command.as_str(), "hello" | "help" | "auth"),
-            "Expected 'hello', 'help' or 'auth'",
+            |command| matches!(command.as_str(), "hello" | "help" | "auth" | "shell-init"),
+            "Expected 'hello', 'help', 'auth' or 'shell-init'",
         )
         .optional();
     let help = construct!(Command::Help { command })
@@ -63,6 +66,11 @@ fn cli() -> OptionParser<Command> {
         .to_options()
         .descr("Manage provider subscriptions")
         .command("auth");
+    let shell_init = pure(())
+        .map(|()| Command::ShellInit)
+        .to_options()
+        .descr("Print Bash integration for the calling shell")
+        .command("shell-init");
 
     let provider = long("provider")
         .help("Provider (gpt, claude, gemini, grok)")
@@ -86,7 +94,7 @@ fn cli() -> OptionParser<Command> {
     let mode = construct!([prompt, goal]);
     let run = construct!(Command::Run(provider, mode));
 
-    construct!([hello, help, auth, run])
+    construct!([hello, help, auth, shell_init, run])
         .to_options()
         .descr(env!("CARGO_PKG_DESCRIPTION"))
         .version(env!("CARGO_PKG_VERSION"))
@@ -129,6 +137,10 @@ fn main() -> ExitCode {
                 println!("{} {}", provider, action.past_tense());
                 Ok(0)
             }),
+            Ok(Command::ShellInit) => {
+                print!("{}", shell_integration::BASH_INIT);
+                Ok(0)
+            }
             Ok(Command::Run(provider, mode)) => {
                 config::resolve(provider).and_then(|provider| session::run(provider, mode))
             }

@@ -4,12 +4,14 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+
+use crate::shell_integration::{BASH_PROMPT, CWD_REPLY};
 
 pub struct Terminal {
     tty: File,
@@ -288,7 +290,9 @@ impl Shell {
         fs::write(
             &rc,
             format!(
-                "PS1='\\u@\\h:\\w\\$ '\n\
+                "PS1=\"${{{BASH_PROMPT}}}\"\n\
+                 unset {BASH_PROMPT}\n\
+                 export -n PS1\n\
                  PS0=$'\\036{prefix}run\\037'\n\
                  PROMPT_COMMAND='printf \"\\036{prefix}%s\\037\" \"$?\"'\n\
                  readonly PS0 PROMPT_COMMAND\n\
@@ -297,6 +301,7 @@ impl Shell {
                  bind 'set enable-bracketed-paste on'\n"
             ),
         )?;
+        let prompt = std::env::var_os(BASH_PROMPT).unwrap_or_else(|| r"\u@\h:\w\$ ".into());
         let pty = Pty::spawn(
             tty,
             Command::new("bash")
@@ -305,6 +310,8 @@ impl Shell {
                 .arg(rc)
                 .arg("-i")
                 .env("INPUTRC", "/dev/null")
+                .env(BASH_PROMPT, prompt)
+                .env_remove(CWD_REPLY)
                 .env_remove("PROMPT_COMMAND"),
         )
         .context("Starting the interactive Bash shell")?;
@@ -317,6 +324,10 @@ impl Shell {
 
     pub fn resize(&self, tty: &Terminal) -> Result<()> {
         self.pty.resize(tty)
+    }
+
+    pub fn working_directory(&self) -> io::Result<PathBuf> {
+        fs::read_link(format!("/proc/{}/cwd", self.pty.child.process.id()))
     }
 
     pub fn queue_keys(&mut self, keys: &[u8]) {

@@ -10,11 +10,14 @@ Linux, Bash 5.1 이상, Rust stable과 Cargo가 필요합니다. 사용할 공�
 
 ```sh
 cargo install --locked --git https://github.com/GG-O-BP/momose-ai.git
+source <(command ai shell-init)
 ai auth login gpt
 ai -p '현재 작업 디렉터리를 출력해'
 ```
 
 위 예시는 `codex`를 사용합니다. `ai`가 검색되지 않으면 Cargo 실행 파일 디렉터리(기본값 `~/.cargo/bin`)가 `PATH`에 있는지 확인합니다. 이 저장소를 이미 클론했다면 저장소 루트에서 `cargo install --path . --locked`로 설치할 수 있습니다.
+
+`source <(command ai shell-init)`를 `~/.bashrc`에 추가하면 새 Bash 세션에서 디렉터리 연동을 사용할 수 있습니다. 연동된 Bash에서 `ai -p '프로젝트 폴더로 이동해'`를 실행하면, 이동 후 그 폴더의 프롬프트에서 바로 입력을 이어갑니다.
 
 | 공급자 | 공식 CLI | 세션 인터페이스 |
 | --- | --- | --- |
@@ -44,7 +47,7 @@ ai auth logout gpt
 - 설치 프로그램의 `y/n`이나 실행 중인 대화형 프로그램의 입력은 해당 프로그램이 사용 중인 Bash PTY로 전달됩니다.
 - 에이전트의 질문이 표시되면 답을 입력합니다. 선택지가 있으면 번호로 고를 수 있습니다.
 - `Ctrl+]`로 셸에 직접 입력하거나 에이전트에게 입력권을 돌려줍니다. 두 입력 대상이 동시에 대기할 때는 화면에 현재 대상이 표시됩니다.
-- `Ctrl+C`로 취소합니다. 완료·취소·실패 후에는 터미널 상태가 복구되고 원래 셸 프롬프트로 돌아갑니다.
+- `Ctrl+C`로 취소합니다. 종료하면 호출한 셸로 돌아갑니다. Bash 연동을 사용하면 성공한 작업의 최종 디렉터리가 호출한 셸에 적용됩니다.
 
 종료 코드는 완료 `0`, 실패 `1`, 인자 오류 `2`, Ctrl+C 취소 `130`입니다.
 

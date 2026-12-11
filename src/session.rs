@@ -7,8 +7,9 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
 use crate::provider::{Action, Event, Mode, Provider};
+use crate::shell_integration::{open_reply, reply_directory};
 use crate::terminal::{Shell, ShellEvent, Terminal};
-use crate::tools::{Answers, Bridge, Question, Reply, ShellResult, Work};
+use crate::tools::{Answers, Bridge, Question, Reply, ShellCommand, ShellResult, Work};
 
 const SWITCH: u8 = 0x1d;
 const CANCEL: u8 = 0x03;
@@ -21,6 +22,7 @@ pub fn run(provider: Provider, mode: Mode) -> Result<u8> {
 fn execute(provider: Provider, mode: Mode) -> Result<u8> {
     let goal = mode.is_goal();
     let cwd = std::env::current_dir()?;
+    let mut cwd_reply = open_reply()?;
     let runtime = tempfile::Builder::new()
         .prefix("momose-")
         .tempdir_in("/tmp")?;
@@ -29,9 +31,11 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
     let mut terminal = Terminal::open()?;
     terminal.enter_raw()?;
     let label = if goal { "goal" } else { "prompt" };
-    terminal.line(&format!(
-        "[ai] {provider} {label}  •  Ctrl+] switch input  •  Ctrl+C cancel"
-    ))?;
+    if goal || cwd_reply.is_none() {
+        terminal.line(&format!(
+            "[ai] {provider} {label}  •  Ctrl+] switch input  •  Ctrl+C cancel"
+        ))?;
+    }
     let shell = Shell::spawn(&terminal, runtime.path())?;
     let mut screen = Screen::new(&mut terminal, shell);
     let (send, receive) = mpsc::channel();
@@ -51,7 +55,15 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
         }
 
         bridge.accept(&send)?;
-        screen.shell_events()?;
+        if screen.shell_events(!goal && cwd_reply.is_some())?
+            && let Some(reply) = cwd_reply.as_mut()
+        {
+            screen.terminal.reset_display()?;
+            reply_directory(reply, &cwd, &screen.shell.working_directory()?)?;
+            let _ = driver.cancel();
+            let _ = process.finish();
+            return Ok(0);
+        }
         for event in receive.try_iter().take(128) {
             let action = match event {
                 Event::Message(message) => driver.message(message)?,
@@ -73,6 +85,14 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
             match action {
                 Action::None => {}
                 Action::Text(message) => screen.agent_output.push_str(&message),
+                Action::Work(Work::Shell(command, reply))
+                    if command.return_to_shell && !goal && cwd_reply.is_none() =>
+                {
+                    reply(ShellResult {
+                        status: 1,
+                        output: "Load the Bash integration in the calling shell with source <(command ai shell-init).".into(),
+                    })?;
+                }
                 Action::Work(work) => screen.work(work)?,
                 Action::Completed => completed = true,
                 Action::Cancelled => {
@@ -92,6 +112,9 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
         if completed && screen.is_idle() {
             process.finish()?;
             screen.finish("Completed")?;
+            if let Some(reply) = &mut cwd_reply {
+                reply_directory(reply, &cwd, &screen.shell.working_directory()?)?;
+            }
             return Ok(0);
         }
         if !driver.ready() && Instant::now() >= startup_deadline {
@@ -125,7 +148,7 @@ struct Screen<'a> {
     prompt_dirty: bool,
     manual: bool,
     focus: Focus,
-    commands: VecDeque<(String, Reply<ShellResult>)>,
+    commands: VecDeque<(ShellCommand, Reply<ShellResult>)>,
     running: Option<Running>,
     questions: VecDeque<Interaction>,
     agent_output: String,
@@ -137,6 +160,7 @@ struct Running {
     output: Vec<u8>,
     started: bool,
     truncated: bool,
+    return_to_shell: bool,
 }
 
 impl Running {
@@ -282,7 +306,7 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    fn shell_events(&mut self) -> Result<()> {
+    fn shell_events(&mut self, allow_return_to_shell: bool) -> Result<bool> {
         for event in self.shell.read()? {
             match event {
                 ShellEvent::Bytes(bytes) => {
@@ -302,13 +326,22 @@ impl<'a> Screen<'a> {
                     self.shell_busy = false;
                     self.prompt_dirty = false;
                     if let Some(running) = self.running.take() {
+                        let return_to_shell = allow_return_to_shell
+                            && running.return_to_shell
+                            && status == 0
+                            && self.commands.is_empty()
+                            && self.questions.is_empty()
+                            && !self.manual;
                         running.complete(status)?;
+                        if return_to_shell {
+                            return Ok(true);
+                        }
                     }
                 }
                 ShellEvent::Closed => bail!("The interactive Bash session exited"),
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn work(&mut self, work: Work) -> Result<()> {
@@ -376,10 +409,11 @@ impl<'a> Screen<'a> {
                 output: Vec::new(),
                 started: false,
                 truncated: false,
+                return_to_shell: command.return_to_shell,
             });
             self.shell_busy = true;
             self.shell
-                .type_command(&command, std::mem::take(&mut self.prompt_dirty));
+                .type_command(&command.text, std::mem::take(&mut self.prompt_dirty));
         }
 
         let focus = if !self.questions.is_empty() && self.focus == Focus::Question {

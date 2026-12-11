@@ -201,6 +201,21 @@ def codex():
         reply(request, {"turn": {"id": "turn", "status": "inProgress"}})
     event("turn/started", turn={"id": "turn", "status": "inProgress"})
     tools = CodexTools()
+    if CASE == "navigate":
+        assert "MOMOSE_AI_CWD_REPLY" not in os.environ
+        assert "MOMOSE_AI_BASH_PROMPT" not in os.environ
+        tools.call(20, "run_shell", command="cd -- no-such-dir", return_to_shell=True)
+        assert tools.result(20)["exit_status"] != 0
+        tools.call(21, "run_shell", command="cd -- " + shlex.quote("target ' directory"),
+                   return_to_shell=True)
+        assert tools.result(21)["exit_status"] == 0
+        log("navigation", receive()["method"])
+        event("item/agentMessage/delta", delta="이동했습니다")
+        return
+    if CASE == "cancel-after-cd":
+        tools.call(20, "run_shell", command="cd subdir && printf 'WAITING_IN_SUBDIR\\n' && read -r answer")
+        assert receive()["method"] == "turn/interrupt"
+        return
     if CASE == "interactive-codex":
         event("item/agentMessage/delta", delta="작업공간에서 OCR 관련 폴더를 찾고, ")
         event("item/agentMessage/delta", delta="해당 폴더에서 Codex를 실행하겠습니다.")
@@ -211,9 +226,12 @@ def codex():
         tools.call(23, "run_shell", command="cd ocr && codex")
         nested = tools.result(23)
         assert nested["exit_status"] == 0
+    elif CASE == "generic-cd":
+        tools.call(20, "run_shell", command="cd subdir")
+        assert tools.result(20)["exit_status"] == 0
     else:
         work(tools)
-    if CASE == "text-only":
+    if CASE in ("text-only", "generic-cd"):
         event("item/agentMessage/delta", delta="TEXT_REPLY")
     if goal:
         event("turn/completed", turn={"id": "turn", "status": "completed"})
