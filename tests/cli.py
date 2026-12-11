@@ -263,6 +263,25 @@ class Cli(unittest.TestCase):
             self.assertNotIn(message, terminal.output)
         self.assertIn(["gpt", "navigation", "turn/interrupt"], self.log())
 
+    def test_interactive_ssh_returns_to_the_calling_bash_without_a_summary(self):
+        (self.bin / "ssh").symlink_to(FAKE)
+        for case, code in [("ssh-handoff", 0), ("ssh-handoff-failed", 37)]:
+            with self.subTest(case=case):
+                terminal = self.terminal("--provider", "gpt", "-p", "ssh로 ssh-test.invalid에 연결해",
+                                         case=case, bash_integration=True)
+                terminal.wait(b"ssh-test.invalid> ")
+                terminal.send(b"exit\r")
+                end = terminal.wait(b"Connection to ssh-test.invalid closed.\r\n")
+                terminal.finish(code)
+                after_ssh = terminal.output[end:]
+                self.assertEqual(after_ssh.count(colored_prompt(terminal.directory)), 1)
+                self.assertNotIn(b"[ai] Completed", after_ssh)
+                self.assertNotIn("SSH 세션이 종료".encode(), after_ssh)
+                self.assertIn(["ssh", "remote-input", "exit"], self.log())
+                terminal.send(b"printf 'LOCAL_SHELL_READY\\n'\r")
+                terminal.wait(b"LOCAL_SHELL_READY\r\n", after=end)
+                terminal.close()
+
     def test_normal_shell_tasks_keep_their_text_and_final_directory(self):
         terminal = self.terminal("--provider", "gpt", "-p", "move and answer", case="generic-cd",
                                  bash_integration=True)

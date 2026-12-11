@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-PROVIDER = {"codex": "gpt", "claude": "claude", "agy": "gemini", "grok": "grok"}[
+PROVIDER = {"codex": "gpt", "claude": "claude", "agy": "gemini", "grok": "grok", "ssh": "ssh"}[
     Path(sys.argv[0]).name
 ]
 CASE = os.environ.get("MOMOSE_TEST_CASE", "pwd")
@@ -216,7 +216,11 @@ def codex():
         tools.call(20, "run_shell", command="cd subdir && printf 'WAITING_IN_SUBDIR\\n' && read -r answer")
         assert receive()["method"] == "turn/interrupt"
         return
-    if CASE == "interactive-codex":
+    if CASE in ("ssh-handoff", "ssh-handoff-failed"):
+        tools.call(22, "run_shell", command="ssh ssh-test.invalid", handoff_terminal=True)
+        tools.result(22)
+        event("item/agentMessage/delta", delta="SSH 세션이 종료되어 로컬 터미널로 돌아왔습니다.")
+    elif CASE == "interactive-codex":
         event("item/agentMessage/delta", delta="작업공간에서 OCR 관련 폴더를 찾고, ")
         event("item/agentMessage/delta", delta="해당 폴더에서 Codex를 실행하겠습니다.")
         tools.call(22, "run_shell", command="find . -type d -name ocr")
@@ -360,6 +364,13 @@ if args[:1] in (["app-server"], ["--print"], ["acp"], ["agent"]):
         claude(args)
     else:
         acp(args)
+elif PROVIDER == "ssh":
+    assert args == ["ssh-test.invalid"]
+    assert all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+    assert os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    log("remote-input", input("ssh-test.invalid> "))
+    print("Connection to ssh-test.invalid closed.", flush=True)
+    sys.exit(37 if CASE == "ssh-handoff-failed" else 0)
 elif PROVIDER == "gpt" and not args and CASE == "interactive-codex":
     assert all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
     assert os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()

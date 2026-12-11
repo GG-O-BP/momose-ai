@@ -330,6 +330,10 @@ impl Shell {
         fs::read_link(format!("/proc/{}/cwd", self.pty.child.process.id()))
     }
 
+    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.pty.exit_status()
+    }
+
     pub fn queue_keys(&mut self, keys: &[u8]) {
         self.pty.queue_keys(keys);
     }

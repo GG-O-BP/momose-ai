@@ -43,15 +43,11 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
     let startup_deadline = Instant::now() + Duration::from_secs(45);
     let mut completed = false;
     loop {
-        for signal in signals.pending() {
-            if signal == SIGWINCH {
-                screen.shell.resize(screen.terminal)?;
-            } else {
-                let _ = driver.cancel();
-                let _ = process.finish();
-                screen.finish("Cancelled")?;
-                return Ok(128 + signal as u8);
-            }
+        if let Some(status) = screen.poll_signals(&mut signals)? {
+            let _ = driver.cancel();
+            let _ = process.finish();
+            screen.finish("Cancelled")?;
+            return Ok(status);
         }
 
         bridge.accept(&send)?;
@@ -108,7 +104,20 @@ fn execute(provider: Provider, mode: Mode) -> Result<u8> {
             bail!("{} failed ({status})", provider.executable());
         }
 
-        screen.schedule()?;
+        if screen.schedule(!goal)? {
+            let _ = driver.cancel();
+            drop(process);
+            let status = screen.wait_for_terminal_program(&mut signals)?;
+            if let (0, Some(reply)) = (status, &mut cwd_reply) {
+                match screen.shell.working_directory() {
+                    Ok(directory) => reply_directory(reply, &cwd, &directory)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            screen.terminal.reset_display()?;
+            return Ok(status);
+        }
         if completed && screen.is_idle() {
             process.finish()?;
             screen.finish("Completed")?;
@@ -291,6 +300,46 @@ impl<'a> Screen<'a> {
             && !self.shell_busy
     }
 
+    fn poll_signals(&mut self, signals: &mut Signals) -> Result<Option<u8>> {
+        for signal in signals.pending() {
+            if signal != SIGWINCH {
+                return Ok(Some(128 + signal as u8));
+            }
+            self.shell.resize(self.terminal)?;
+        }
+        Ok(None)
+    }
+
+    fn wait_for_terminal_program(&mut self, signals: &mut Signals) -> Result<u8> {
+        let mut keys = [0; 1024];
+        loop {
+            if let Some(status) = self.poll_signals(signals)? {
+                return Ok(status);
+            }
+            for event in self.shell.read()? {
+                match event {
+                    ShellEvent::Bytes(bytes) => self.terminal.relay(&bytes)?,
+                    ShellEvent::CommandStarted => {}
+                    // Stop before relaying the PTY's next prompt. The caller owns input now.
+                    ShellEvent::Prompt(status) => return Ok(u8::try_from(status)?),
+                    ShellEvent::Closed => {
+                        let status = self
+                            .shell
+                            .exit_status()?
+                            .context("The foreground program closed its terminal before exiting")?;
+                        return Ok(status.code().unwrap_or(1) as u8);
+                    }
+                }
+            }
+            let count = self.terminal.read(&mut keys)?;
+            if keys[..count].contains(&CANCEL) {
+                return Ok(130);
+            }
+            self.shell.queue_keys(&keys[..count]);
+            self.shell.flush_keys()?;
+        }
+    }
+
     fn finish(&mut self, label: &str) -> Result<()> {
         self.terminal.reset_display()?;
         if label == "Completed" && !self.agent_output.trim().is_empty() {
@@ -388,7 +437,7 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    fn schedule(&mut self) -> Result<()> {
+    fn schedule(&mut self, allow_handoff: bool) -> Result<bool> {
         if !self.manual
             && !self.shell_busy
             && self.questions.is_empty()
@@ -404,6 +453,13 @@ impl<'a> Screen<'a> {
             && let Some((command, reply)) = self.commands.pop_front()
         {
             self.agent_output.clear();
+            self.shell_busy = true;
+            self.shell
+                .type_command(&command.text, std::mem::take(&mut self.prompt_dirty));
+            if allow_handoff && command.handoff_terminal && self.commands.is_empty() {
+                self.shell.flush_keys()?;
+                return Ok(true);
+            }
             self.running = Some(Running {
                 reply,
                 output: Vec::new(),
@@ -411,9 +467,6 @@ impl<'a> Screen<'a> {
                 truncated: false,
                 return_to_shell: command.return_to_shell,
             });
-            self.shell_busy = true;
-            self.shell
-                .type_command(&command.text, std::mem::take(&mut self.prompt_dirty));
         }
 
         let focus = if !self.questions.is_empty() && self.focus == Focus::Question {
@@ -431,7 +484,7 @@ impl<'a> Screen<'a> {
             self.change_focus(focus)?;
         }
         self.shell.flush_keys()?;
-        Ok(())
+        Ok(false)
     }
 
     fn change_focus(&mut self, focus: Focus) -> Result<()> {

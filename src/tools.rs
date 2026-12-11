@@ -12,7 +12,9 @@ use crate::provider::Event;
 pub const GUIDANCE: &str = concat!(
     "Start terminal tasks with the first necessary run_shell call. ",
     "Use run_shell for every shell command in the user's live Bash terminal. ",
-    "Launch interactive programs as foreground commands so the user can type in them. ",
+    "When a prompt only asks to connect over SSH or open an interactive program for the user, ",
+    "run that foreground command with handoff_terminal set to true. The user takes over ",
+    "immediately and returns to their original shell as soon as the program exits. ",
     "The shell is persistent, so its directory and environment carry over. ",
     "When the user's prompt only asks to move to a directory, locate it if needed, then ",
     "enter only the cd command with return_to_shell set to true. The Bash prompt shows ",
@@ -95,6 +97,7 @@ pub struct ShellResult {
 pub struct ShellCommand {
     pub text: String,
     pub return_to_shell: bool,
+    pub handoff_terminal: bool,
 }
 
 pub enum Work {
@@ -114,6 +117,10 @@ pub fn definitions() -> [Value; 2] {
                     "return_to_shell": {
                         "type": "boolean",
                         "description": "For a prompt that only asks to change directory, run only cd and set this to true to return control to the calling Bash on success."
+                    },
+                    "handoff_terminal": {
+                        "type": "boolean",
+                        "description": "For a prompt that only asks to open SSH or another interactive program for the user, set this to true. Hands input to the program at launch and returns directly to the original shell when it exits."
                     }
                 },
                 "required": ["command"],
@@ -150,6 +157,7 @@ pub fn call(name: &str, args: &Value, reply: Reply<ToolReply>) -> Result<Option<
                     ShellCommand {
                         text: command.into(),
                         return_to_shell: args["return_to_shell"] == true,
+                        handoff_terminal: args["handoff_terminal"] == true,
                     },
                     Box::new(move |result| {
                         reply(Ok(
