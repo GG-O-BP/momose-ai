@@ -1,0 +1,544 @@
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+use signal_hook::iterator::Signals;
+
+use crate::provider::{Action, Event, Mode, Provider};
+use crate::terminal::{Shell, ShellEvent, Terminal};
+use crate::tools::{Answers, Bridge, Question, Reply, ShellResult, Work};
+
+const SWITCH: u8 = 0x1d;
+const CANCEL: u8 = 0x03;
+const CAPTURE_LIMIT: usize = 64 * 1024;
+
+pub fn run(provider: Provider, mode: Mode) -> Result<u8> {
+    execute(provider, mode).with_context(|| format!("{provider} session failed"))
+}
+
+fn execute(provider: Provider, mode: Mode) -> Result<u8> {
+    let goal = mode.is_goal();
+    let cwd = std::env::current_dir()?;
+    let runtime = tempfile::Builder::new()
+        .prefix("momose-")
+        .tempdir_in("/tmp")?;
+    let bridge = Bridge::new(runtime.path())?;
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH])?;
+    let mut terminal = Terminal::open()?;
+    terminal.enter_raw()?;
+    let label = if goal { "goal" } else { "prompt" };
+    terminal.line(&format!(
+        "[ai] {provider} {label}  •  Ctrl+] switch input  •  Ctrl+C cancel"
+    ))?;
+    let shell = Shell::spawn(&terminal, runtime.path())?;
+    let mut screen = Screen::new(&mut terminal, shell);
+    let (send, receive) = mpsc::channel();
+    let (mut process, mut driver) = provider.start(mode, &cwd, &bridge, &send)?;
+    let startup_deadline = Instant::now() + Duration::from_secs(45);
+    let mut completed = false;
+    loop {
+        for signal in signals.pending() {
+            if signal == SIGWINCH {
+                screen.shell.resize(screen.terminal)?;
+            } else {
+                let _ = driver.cancel();
+                let _ = process.finish();
+                screen.finish("Cancelled")?;
+                return Ok(128 + signal as u8);
+            }
+        }
+
+        bridge.accept(&send)?;
+        screen.shell_events()?;
+        for event in receive.try_iter().take(128) {
+            let action = match event {
+                Event::Message(message) => driver.message(message)?,
+                Event::Work(work) => Action::Work(work),
+                Event::Diagnostic(line) => {
+                    screen.diagnostic(&line)?;
+                    continue;
+                }
+                Event::ReadError(error) => return Err(error).context("Reading the CLI protocol"),
+                Event::Closed if completed => break,
+                Event::Closed => {
+                    process.finish()?;
+                    bail!(
+                        "{} exited before completing the {label}. Check sign-in and CLI version.",
+                        provider.executable()
+                    );
+                }
+            };
+            match action {
+                Action::None => {}
+                Action::Text(message) => screen.agent_output.push_str(&message),
+                Action::Work(work) => screen.work(work)?,
+                Action::Completed => completed = true,
+                Action::Cancelled => {
+                    let _ = process.finish();
+                    screen.finish("Cancelled")?;
+                    return Ok(130);
+                }
+            }
+        }
+        if let Some(status) = process.exit_status()?
+            && !status.success()
+        {
+            bail!("{} failed ({status})", provider.executable());
+        }
+
+        screen.schedule()?;
+        if completed && screen.is_idle() {
+            process.finish()?;
+            screen.finish("Completed")?;
+            return Ok(0);
+        }
+        if !driver.ready() && Instant::now() >= startup_deadline {
+            bail!(
+                "{} did not start the {label}. Check sign-in and CLI version.",
+                provider.executable()
+            );
+        }
+
+        if !screen.read_keys()? {
+            let _ = driver.cancel();
+            let _ = process.finish();
+            screen.finish("Cancelled")?;
+            return Ok(130);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Agent,
+    Question,
+    Shell,
+}
+
+struct Screen<'a> {
+    terminal: &'a mut Terminal,
+    shell: Shell,
+    shell_ready: bool,
+    shell_busy: bool,
+    prompt_dirty: bool,
+    manual: bool,
+    focus: Focus,
+    commands: VecDeque<(String, Reply<ShellResult>)>,
+    running: Option<Running>,
+    questions: VecDeque<Interaction>,
+    agent_output: String,
+    diagnostics: String,
+}
+
+struct Running {
+    reply: Reply<ShellResult>,
+    output: Vec<u8>,
+    started: bool,
+    truncated: bool,
+}
+
+impl Running {
+    fn capture(&mut self, bytes: &[u8]) {
+        if self.started {
+            let available = CAPTURE_LIMIT - self.output.len();
+            self.output
+                .extend_from_slice(&bytes[..available.min(bytes.len())]);
+            self.truncated |= bytes.len() > available;
+        }
+    }
+
+    fn complete(self, status: i32) -> Result<()> {
+        let mut output = String::from_utf8_lossy(&self.output).replace("\r\n", "\n");
+        if self.truncated {
+            output.push_str("\n[ai] Output truncated after 64 KiB");
+        }
+        (self.reply)(ShellResult { status, output })
+    }
+}
+
+struct Interaction {
+    questions: VecDeque<Question>,
+    reply: Reply<Answers>,
+    answers: Answers,
+    buffer: Vec<u8>,
+    escape: Escape,
+}
+
+#[derive(Default)]
+enum Escape {
+    #[default]
+    None,
+    Start,
+    Sequence,
+}
+
+impl Interaction {
+    fn new(questions: Vec<Question>, reply: Reply<Answers>) -> Self {
+        Self {
+            questions: questions.into(),
+            reply,
+            answers: Vec::new(),
+            buffer: Vec::new(),
+            escape: Escape::None,
+        }
+    }
+
+    fn question(&self) -> &Question {
+        self.questions.front().expect("active question")
+    }
+
+    fn write_prompt(&self, terminal: &mut Terminal) -> Result<()> {
+        terminal.write(b"\r\x1b[2Kagent> ")?;
+        match std::str::from_utf8(&self.buffer) {
+            Ok(text) if self.question().secret => {
+                terminal.write(&vec![b'*'; text.chars().count()])?
+            }
+            Ok(text) => terminal.text(text)?,
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn edit(&mut self, key: u8) -> bool {
+        match self.escape {
+            Escape::Start => {
+                self.escape = if matches!(key, b'[' | b'O') {
+                    Escape::Sequence
+                } else {
+                    Escape::None
+                };
+                return false;
+            }
+            Escape::Sequence => {
+                if (0x40..=0x7e).contains(&key) {
+                    self.escape = Escape::None;
+                }
+                return false;
+            }
+            Escape::None => {}
+        }
+        match key {
+            0x1b => self.escape = Escape::Start,
+            0x08 | 0x7f => {
+                if let Some(pos) = self.buffer.iter().rposition(|&b| b & 0xc0 != 0x80) {
+                    self.buffer.truncate(pos);
+                    return true;
+                }
+            }
+            0x15 => {
+                self.buffer.clear();
+                return true;
+            }
+            0x20..=0x7e | 0x80..=0xff if self.buffer.len() < CAPTURE_LIMIT => {
+                self.buffer.push(key);
+                return std::str::from_utf8(&self.buffer).is_ok();
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+impl<'a> Screen<'a> {
+    fn new(terminal: &'a mut Terminal, shell: Shell) -> Self {
+        Self {
+            terminal,
+            shell,
+            shell_ready: false,
+            shell_busy: false,
+            prompt_dirty: false,
+            manual: false,
+            focus: Focus::Agent,
+            commands: VecDeque::new(),
+            running: None,
+            questions: VecDeque::new(),
+            agent_output: String::new(),
+            diagnostics: String::new(),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.running.is_none()
+            && self.commands.is_empty()
+            && self.questions.is_empty()
+            && !self.manual
+            && !self.shell_busy
+    }
+
+    fn finish(&mut self, label: &str) -> Result<()> {
+        self.terminal.reset_display()?;
+        if label == "Completed" && !self.agent_output.trim().is_empty() {
+            self.terminal.line(self.agent_output.trim_end())?;
+        }
+        self.terminal.line(&format!("[ai] {label}"))?;
+        Ok(())
+    }
+
+    fn note(&mut self, line: &str) -> Result<()> {
+        self.prompt_dirty = true;
+        self.terminal.line(line)?;
+        Ok(())
+    }
+
+    fn shell_events(&mut self) -> Result<()> {
+        for event in self.shell.read()? {
+            match event {
+                ShellEvent::Bytes(bytes) => {
+                    self.terminal.relay(&bytes)?;
+                    if let Some(running) = &mut self.running {
+                        running.capture(&bytes);
+                    }
+                }
+                ShellEvent::CommandStarted => {
+                    self.shell_busy = true;
+                    if let Some(running) = &mut self.running {
+                        running.started = true;
+                    }
+                }
+                ShellEvent::Prompt(status) => {
+                    self.shell_ready = true;
+                    self.shell_busy = false;
+                    self.prompt_dirty = false;
+                    if let Some(running) = self.running.take() {
+                        running.complete(status)?;
+                    }
+                }
+                ShellEvent::Closed => bail!("The interactive Bash session exited"),
+            }
+        }
+        Ok(())
+    }
+
+    fn work(&mut self, work: Work) -> Result<()> {
+        match work {
+            Work::Shell(command, reply) => self.commands.push_back((command, reply)),
+            Work::Ask(questions, reply) => {
+                self.agent_output.clear();
+                let show = self.questions.is_empty();
+                self.questions.push_back(Interaction::new(questions, reply));
+                if show {
+                    self.show_question()?;
+                    if self.focus == Focus::Shell {
+                        self.note("[ai] Input → shell (Ctrl+] for the agent question)")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn show_question(&mut self) -> Result<()> {
+        if let Some(interaction) = self.questions.front() {
+            let question = interaction.question();
+            self.prompt_dirty = true;
+            self.terminal.line(&format!("[ai] {}", question.text))?;
+            for (index, choice) in question.choices.iter().enumerate() {
+                let description = if choice.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", choice.description)
+                };
+                self.terminal.text(&format!(
+                    "  {}. {}{}\n",
+                    index + 1,
+                    choice.label,
+                    description
+                ))?;
+            }
+            if question.multiple {
+                self.terminal
+                    .text("Enter option numbers separated by commas.\n")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule(&mut self) -> Result<()> {
+        if !self.manual
+            && !self.shell_busy
+            && self.questions.is_empty()
+            && !self.diagnostics.is_empty()
+        {
+            let diagnostics = std::mem::take(&mut self.diagnostics);
+            self.note(diagnostics.trim_end())?;
+        }
+        if !self.manual
+            && !self.shell_busy
+            && self.shell_ready
+            && self.questions.is_empty()
+            && let Some((command, reply)) = self.commands.pop_front()
+        {
+            self.agent_output.clear();
+            self.running = Some(Running {
+                reply,
+                output: Vec::new(),
+                started: false,
+                truncated: false,
+            });
+            self.shell_busy = true;
+            self.shell
+                .type_command(&command, std::mem::take(&mut self.prompt_dirty));
+        }
+
+        let focus = if !self.questions.is_empty() && self.focus == Focus::Question {
+            Focus::Question
+        } else if self.manual || self.shell_busy {
+            Focus::Shell
+        } else if !self.questions.is_empty() {
+            Focus::Question
+        } else {
+            Focus::Agent
+        };
+        if self.questions.is_empty() && !self.manual {
+            self.focus = focus;
+        } else {
+            self.change_focus(focus)?;
+        }
+        self.shell.flush_keys()?;
+        Ok(())
+    }
+
+    fn change_focus(&mut self, focus: Focus) -> Result<()> {
+        if self.focus != focus {
+            self.focus = focus;
+            self.note(match focus {
+                Focus::Agent => "[ai] Input → agent (Ctrl+] for shell)",
+                Focus::Question => "[ai] Input → agent answer (Ctrl+] for shell)",
+                Focus::Shell => "[ai] Input → shell (Ctrl+] to switch)",
+            })?;
+            if focus == Focus::Question
+                && let Some(interaction) = self.questions.front()
+            {
+                interaction.write_prompt(self.terminal)?;
+            }
+            if focus == Focus::Shell {
+                self.restore_shell_prompt();
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_shell_prompt(&mut self) {
+        if self.shell_ready && !self.shell_busy && std::mem::take(&mut self.prompt_dirty) {
+            self.shell.redraw_prompt();
+        }
+    }
+
+    fn diagnostic(&mut self, line: &str) -> Result<()> {
+        let line = format!("[provider] {line}");
+        if self.focus == Focus::Agent && !self.shell_busy {
+            return self.note(&line);
+        }
+        self.diagnostics.push_str(&line);
+        self.diagnostics.push('\n');
+        Ok(())
+    }
+
+    fn switch(&mut self) -> Result<()> {
+        match (self.focus, self.questions.is_empty()) {
+            (Focus::Shell, false) => {
+                self.manual = false;
+                self.change_focus(Focus::Question)
+            }
+            (Focus::Question, false) => {
+                self.manual |= !self.shell_busy;
+                self.change_focus(Focus::Shell)
+            }
+            (Focus::Shell, true) => {
+                self.manual = !self.manual;
+                self.note(if self.manual {
+                    "[ai] Manual shell input enabled"
+                } else {
+                    "[ai] Shell returned to the agent"
+                })?;
+                if !self.manual && !self.shell_busy {
+                    self.change_focus(Focus::Agent)?;
+                } else if self.manual {
+                    self.restore_shell_prompt();
+                }
+                Ok(())
+            }
+            _ => {
+                self.manual = true;
+                self.change_focus(Focus::Shell)
+            }
+        }
+    }
+
+    fn read_keys(&mut self) -> Result<bool> {
+        let mut keys = [0; 1024];
+        let count = self.terminal.read(&mut keys)?;
+        let mut after_return = false;
+        for &key in &keys[..count] {
+            if key == CANCEL {
+                return Ok(false);
+            }
+            if key == SWITCH {
+                self.switch()?;
+                continue;
+            }
+            match self.focus {
+                Focus::Shell => {
+                    self.shell.queue_keys(&[key]);
+                    if matches!(key, b'\r' | b'\n') {
+                        self.shell_busy = true;
+                    }
+                }
+                Focus::Question => {
+                    if key == b'\n' && after_return {
+                        after_return = false;
+                        continue;
+                    }
+                    if matches!(key, b'\r' | b'\n') {
+                        after_return = true;
+                        self.submit_answer()?;
+                    } else {
+                        after_return = false;
+                        if let Some(interaction) = self.questions.front_mut()
+                            && interaction.edit(key)
+                        {
+                            interaction.write_prompt(self.terminal)?;
+                        }
+                    }
+                }
+                Focus::Agent => {}
+            }
+        }
+        Ok(true)
+    }
+
+    fn submit_answer(&mut self) -> Result<()> {
+        let Some(interaction) = self.questions.front_mut() else {
+            return Ok(());
+        };
+        let text = String::from_utf8_lossy(&interaction.buffer);
+        let Some(answer) = interaction.question().resolve(&text) else {
+            self.terminal.line("[ai] Enter a valid answer")?;
+            interaction.write_prompt(self.terminal)?;
+            return Ok(());
+        };
+        interaction.buffer.clear();
+        interaction.answers.push(answer);
+        interaction.questions.pop_front();
+        if interaction.questions.is_empty() {
+            let interaction = self.questions.pop_front().expect("active interaction");
+            (interaction.reply)(interaction.answers)?;
+        }
+
+        self.terminal.write(b"\r\n")?;
+        if !self.questions.is_empty() {
+            self.show_question()?;
+            self.questions
+                .front()
+                .expect("active question")
+                .write_prompt(self.terminal)?;
+        } else if self.manual || self.shell_busy {
+            self.change_focus(Focus::Shell)?;
+        } else {
+            self.change_focus(Focus::Agent)?;
+        }
+        Ok(())
+    }
+}
