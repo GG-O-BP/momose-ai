@@ -1,0 +1,324 @@
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import pwd
+import select
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+
+AI = sys.argv.pop(1)
+FAKE = Path(__file__).with_name("fake_provider.py").resolve()
+PROVIDERS = ("gpt", "claude", "gemini", "grok")
+TEXT = '  작업 "경로"와 \'인용\'\n두 번째 줄  '
+AGENT_INPUT = "Input → agent answer".encode()
+SHELL_INPUT = "Input → shell".encode()
+SWITCH = b"\x1d"
+SHELL_PREFIX = f"{pwd.getpwuid(os.getuid()).pw_name}@{socket.gethostname().split('.')[0]}:"
+
+
+class Terminal:
+    def __init__(self, suite, args, case):
+        self.directory = suite.root / "workspace"
+        self.directory.mkdir(exist_ok=True)
+        (self.directory / "subdir").mkdir(exist_ok=True)
+        if case == "interactive-codex":
+            (self.directory / "ocr").mkdir(exist_ok=True)
+        script = self.directory / "invoke"
+        script.write_text(
+            'before=$(stty -g)\n' + shlex.join([AI, *args]) + '\nrc=$?\n'
+            'if test "$before" = "$(stty -g)"; then printf "TTY_RESTORED=%s\\n" "$rc"; fi\n'
+        )
+        env = dict(suite.env, MOMOSE_TEST_CASE=case, TERM="xterm-256color",
+                   PS1="outer> ", INPUTRC="/dev/null", HISTFILE="/dev/null")
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(self.directory)
+            os.execve("/bin/bash", ["bash", "--noprofile", "--norc", "-i"], env)
+        suite.addCleanup(self.close)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 150, 0, 0))
+        self.output = bytearray()
+        self.wait(b"outer> ")
+        self.send(b". ./invoke\r")
+
+    def send(self, keys):
+        os.write(self.fd, keys)
+
+    def shell_prompt(self):
+        try:
+            directory = Path("~") / self.directory.relative_to(Path.home())
+        except ValueError:
+            directory = self.directory
+        sigil = "#" if os.geteuid() == 0 else "$"
+        return f"{SHELL_PREFIX}{directory}{sigil} ".encode()
+
+    def read(self, seconds):
+        if not select.select([self.fd], [], [], seconds)[0]:
+            return
+        try:
+            data = os.read(self.fd, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            data = b""
+        if not data:
+            raise AssertionError(f"PTY closed: {self.output.decode(errors='replace')}")
+        self.output.extend(data)
+
+    def wait(self, pattern, after=0, timeout=9):
+        deadline = time.monotonic() + timeout
+        while (pos := self.output.find(pattern, after)) < 0:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Missing {pattern!r}: {self.output.decode(errors='replace')}")
+            self.read(.05)
+        return pos + len(pattern)
+
+    def finish(self, code=0):
+        restored = self.wait(f"TTY_RESTORED={code}\r\n".encode())
+        self.wait(b"outer> ", after=restored)
+
+    def close(self):
+        if self.fd is None:
+            return
+        os.close(self.fd)
+        self.fd = None
+        try:
+            os.kill(self.pid, signal.SIGHUP)
+        except ProcessLookupError:
+            pass
+        os.waitpid(self.pid, 0)
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="momose-pty-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for executable in ("codex", "claude", "agy", "grok"):
+            (self.bin / executable).symlink_to(FAKE)
+        self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin",
+                        XDG_CONFIG_HOME=str(self.root / "config"),
+                        MOMOSE_TEST_STATE=str(self.root))
+        self.default = self.root / "config" / "momose-ai" / "default-provider"
+
+    def log(self):
+        path = self.root / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def invoke(self, *args, case="pwd", code=0):
+        process = subprocess.run([AI, *args], capture_output=True, text=True, timeout=8,
+                                 env=dict(self.env, MOMOSE_TEST_CASE=case))
+        self.assertEqual(process.returncode, code, (process.stdout, process.stderr))
+        return process
+
+    def terminal(self, *args, case="pwd"):
+        return Terminal(self, args, case)
+
+    def test_parser_and_existing_commands(self):
+        self.assertIn("Hello, world!", self.invoke("hello").stdout)
+        self.assertIn("Hello, Rust!", self.invoke("hello", "Rust").stdout)
+        self.assertIn("Usage: ai hello", self.invoke("help", "hello").stdout)
+        self.assertIn("login", self.invoke("auth", "--help").stdout)
+        self.assertIn("--prompt", self.invoke("--help").stdout)
+        self.assertIn("0.1.0", self.invoke("--version").stdout)
+        for args in [
+            (), ("-p",), ("-g", " "), ("--prompt", ""), ("-p", "one", "--goal", "two"),
+            ("--provider", "unknown", "-p", "test"), ("auth", "login", "unknown"),
+            ("auth", "login", "gpt", "-p", "test"), ("hello", "-p", "test"),
+            ("--provider", "gpt"), ("-p", "one", "--prompt", "two"),
+        ]:
+            with self.subTest(args=args):
+                self.assertIn("Usage: ai", self.invoke(*args, code=2).stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_auth_all_providers_and_default_selection(self):
+        for provider in ("claude", "gpt", "gemini", "grok"):
+            with self.subTest(provider=provider):
+                self.invoke("auth", "login", provider)
+                self.assertEqual(self.default.read_text(), "claude\n")
+        default = self.terminal("-p", "default", case="immediate")
+        default.finish()
+        default.close()
+        override = self.terminal("--prompt", "override", "--provider", "gpt", case="immediate")
+        override.finish()
+        override.close()
+        self.assertIn(["claude", "prompt", "default"], self.log())
+        self.assertIn(["gpt", "prompt", "override"], self.log())
+
+        logout = self.terminal("auth", "logout", "gemini")
+        logout.finish()
+        logout.close()
+        self.assertIn(["gemini", "logout", "/logout"], self.log())
+        self.assertEqual(self.default.read_text(), "claude\n")
+        for provider in ("gpt", "grok", "claude"):
+            self.invoke("auth", "logout", provider)
+            self.assertIn([provider, "logout"], self.log())
+        self.assertFalse(self.default.exists())
+        self.assertIn("Choose a provider", self.invoke("-p", "test", code=1).stderr)
+        self.invoke("auth", "login", "grok")
+        self.assertEqual(self.default.read_text(), "grok\n")
+
+    def test_failed_and_unconfirmed_auth_preserve_settings(self):
+        self.invoke("auth", "login", "gpt", code=1, case="auth-no-confirm")
+        self.assertFalse(self.default.exists())
+        self.invoke("auth", "login", "gpt")
+        self.invoke("auth", "logout", "gpt", code=1, case="auth-no-confirm")
+        self.assertEqual(self.default.read_text(), "gpt\n")
+        self.invoke("auth", "logout", "gpt", code=1, case="auth-failure")
+        self.assertEqual(self.default.read_text(), "gpt\n")
+        (self.bin / "grok").unlink()
+        result = self.invoke("auth", "login", "grok", code=1)
+        self.assertIn("grok: install the official grok CLI", result.stderr)
+
+    def test_four_provider_prompts_and_goals_preserve_text(self):
+        for provider in PROVIDERS:
+            for flag, mode in (("--prompt", "prompt"), ("--goal", "goal")):
+                with self.subTest(provider=provider, flag=flag):
+                    offset = len(self.log())
+                    terminal = self.terminal("--provider", provider, flag, TEXT, case="question")
+                    end = terminal.wait(AGENT_INPUT)
+                    self.assertIn("작업 경로?".encode(), terminal.output)
+                    self.assertIn(b"1. /var/tmp", terminal.output)
+                    time.sleep(.10)
+                    self.assertFalse(any(entry[1] == "agent-answer" for entry in self.log()[offset:]))
+                    terminal.send(b"2\r")
+                    terminal.wait(b"\r/tmp\r\n", after=end)
+                    terminal.finish()
+                    terminal.close()
+                    self.assertIn([provider, mode, TEXT], self.log())
+                    self.assertIn([provider, "agent-answer", "/tmp"], self.log())
+
+    def test_relative_pwd_runs_in_the_visible_shell(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "pwd를 실행해")
+        terminal.finish()
+        directory = str(terminal.directory).encode()
+        echoed = terminal.output.find(terminal.shell_prompt() + b"pwd\r\n")
+        printed = terminal.output.find(b"\r" + directory + b"\r\n")
+        self.assertGreaterEqual(echoed, 0)
+        self.assertGreater(printed, echoed)
+        self.assertIn(["gpt", "shell-output", str(terminal.directory) + "\n"], self.log())
+
+    def test_agent_types_commands_at_the_shell_prompt_and_hands_input_to_codex(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "ocr을 다루는 폴더를 찾아서 codex를 실행해.",
+                                 case="interactive-codex")
+        prompt = terminal.shell_prompt()
+        end = terminal.wait(prompt + b"find . -type d -name ocr\r\n")
+        end = terminal.wait(b"\r./ocr\r\n", after=end)
+        end = terminal.wait(prompt + b"cd ocr && codex\r\n", after=end)
+        terminal.wait(b"nested-codex> ", after=end)
+        self.assertNotIn(b"TTY_RESTORED=", terminal.output)
+        terminal.send(b"/exit\r")
+        terminal.finish()
+        self.assertNotIn("실행하겠습니다".encode(), terminal.output)
+        self.assertNotIn("이동하겠습니다".encode(), terminal.output)
+        self.assertIn(["gpt", "interactive-codex-cwd", str(terminal.directory / "ocr")], self.log())
+        self.assertIn(["gpt", "interactive-codex-input", "/exit"], self.log())
+
+    def test_text_reply_appears_on_its_own_line(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "explain", case="text-only")
+        terminal.finish()
+        self.assertIn(b"\r\nTEXT_REPLY\r\n", terminal.output)
+        self.assertNotIn(terminal.shell_prompt() + b"TEXT_REPLY", terminal.output)
+
+    def test_native_gemini_choices_and_free_text(self):
+        for reply, expected in [(b"2", {"q1": "2"}), (b"/other path", {"q1_other": "/other path"})]:
+            terminal = self.terminal("--provider", "gemini", "-p", "ask", case="acp-form")
+            terminal.wait(AGENT_INPUT)
+            self.assertIn(b"2. /var/tmp", terminal.output)
+            terminal.send(reply + b"\r")
+            terminal.finish()
+            terminal.close()
+            self.assertIn(["gemini", "form-content", expected], self.log())
+
+    def test_native_question_and_manual_shell_routing(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "작업 경로를 먼저 물어봐", case="native-question")
+        end = terminal.wait(AGENT_INPUT)
+        terminal.send(SWITCH)
+        end = terminal.wait(SHELL_INPUT, after=end)
+        terminal.send(b"printf 'MANUAL_ONLY\\n'\r")
+        end = terminal.wait(b"\rMANUAL_ONLY\r\n", after=end)
+        self.assertFalse(any(entry[1] == "agent-answer" for entry in self.log()))
+        terminal.send(SWITCH)
+        end = terminal.wait(AGENT_INPUT, after=end)
+        terminal.send(b"1\r")
+        prompt = terminal.shell_prompt()
+        end = terminal.wait(prompt + b"printf '%s\\n' /var/tmp\r\n", after=end)
+        terminal.wait(b"\r/var/tmp\r\n", after=end)
+        terminal.finish()
+        self.assertIn(["gpt", "agent-answer", "/var/tmp"], self.log())
+
+    def test_running_shell_and_agent_question_keep_separate_keys(self):
+        terminal = self.terminal("--provider", "gpt", "-g", "ask while installing", case="overlap")
+        end = terminal.wait(b"\rINSTALLER_READY\r\n")
+        end = terminal.wait(b"Input \xe2\x86\x92 shell (Ctrl+] for the agent question)", after=end)
+        terminal.send(SWITCH)
+        end = terminal.wait(AGENT_INPUT, after=end)
+        terminal.send(b"2\r")
+        end = terminal.wait(SHELL_INPUT, after=end)
+        terminal.send(b"y\r")
+        terminal.wait(b"\r\nSHELL_ANSWER=y\r\n", after=end)
+        terminal.finish()
+        self.assertIn(["gpt", "agent-answer", "beta"], self.log())
+
+    def test_shell_persists_and_reports_exit_status(self):
+        terminal = self.terminal("--provider", "claude", "-p", "work", case="persistent")
+        terminal.finish()
+        value = str(terminal.directory / "subdir") + "=hello world\n"
+        self.assertIn(["claude", "shell-output", value], self.log())
+
+    def test_cancellation_restores_terminal_and_kills_jobs(self):
+        terminal = self.terminal("--provider", "gemini", "-p", "wait for my answer", case="waiting-cancel")
+        terminal.wait(AGENT_INPUT)
+        terminal.send(b"\x03")
+        terminal.wait(b"[ai] Cancelled")
+        terminal.finish(130)
+        terminal.close()
+        self.assertFalse(any(entry[1] == "agent-answer" for entry in self.log()))
+
+        terminal = self.terminal("--provider", "gpt", "-p", "run a process", case="job-cancel")
+        jobfile = terminal.directory / "long-job"
+        deadline = time.monotonic() + 6
+        while not jobfile.exists() or not jobfile.stat().st_size:
+            terminal.read(.02)
+            self.assertLess(time.monotonic(), deadline)
+        child = int(jobfile.read_text())
+        terminal.wait(b"\x1b[?1003;1004;1006h")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        for mode in (1000, 1002, 1003, 1004, 1006, 1049):
+            self.assertIn(f"\x1b[?{mode}l".encode(), terminal.output)
+        self.assertEqual(terminal.output.count(b"\x1b[?1005l"), 1)
+        stat = Path(f"/proc/{child}/stat")
+        try:
+            self.assertEqual(stat.read_text().rsplit(")", 1)[1].split()[0], "Z")
+        except FileNotFoundError:
+            pass
+
+    def test_provider_failures_and_unsupported_goals(self):
+        for provider, case, code in (("gpt", "child-failure", 1), ("claude", "unsupported", 1),
+                                     ("grok", "unsupported", 1), ("gemini", "unsupported", 1),
+                                     ("gpt", "unsupported", 1), ("gpt", "late-failure", 1)):
+            with self.subTest(provider=provider, case=case):
+                terminal = self.terminal("--provider", provider, "-g", "test", case=case)
+                terminal.finish(code)
+                self.assertIn(f"ai: {provider} session failed".encode(), terminal.output)
+                if case == "unsupported":
+                    self.assertRegex(terminal.output.decode(), r"/goal|thread/goal/set")
+                terminal.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
