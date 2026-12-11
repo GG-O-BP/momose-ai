@@ -18,14 +18,14 @@ pub const GUIDANCE: &str = concat!(
     "immediately and returns to their original shell as soon as the program exits. ",
     "The shell is persistent, so its directory and environment carry over. ",
     "Honor the task's requested search scope. Otherwise start with names in the current project ",
-    "or a relevant workspace. For a location request, try a shallow directory-name search such as ",
-    "find . -maxdepth 4 -type d ",
-    "before searching file contents. Check candidate contents with rg if available, or with git grep ",
-    "or grep over the relevant paths. Widen the search as needed, including the home directory or / ",
-    "when the task requires that scope. Use timeout_seconds to give exploratory commands a time budget, ",
-    "such as 15 seconds for a first pass. An output limit such as head does not bound search time. ",
-    "If a search times out, use its partial ",
-    "output to choose the next scope and time budget. ",
+    "or a relevant workspace. For a location request, run a shallow name search on its own, ",
+    "such as find . -maxdepth 4 -iname '*keyword*', and review its results before running another search. ",
+    "Inspect matching files or directories first. Search file contents with rg, git grep, or grep ",
+    "in the relevant candidates. Widen the search as needed, including the home directory or / ",
+    "when the task requires that scope. Common recursive searches have a short default time budget. ",
+    "Set timeout_seconds for a different budget, or use 0 when the task needs to wait for a full scan. ",
+    "An output limit such as head does not bound search time. Use partial output from a timeout ",
+    "to decide if the result is already sufficient, or if another search is needed. ",
     "When the user's prompt only asks to move to a directory, locate it if needed, then ",
     "enter only the cd command with return_to_shell set to true. The Bash prompt shows ",
     "the new directory and the user resumes typing there immediately. ",
@@ -136,8 +136,8 @@ pub fn definitions() -> [Value; 2] {
                     },
                     "timeout_seconds": {
                         "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional wall-clock time budget for the running command. Useful for exploratory searches. On timeout the tool returns status 124, timed_out: true, and partial output. Omit when handing off the terminal."
+                        "minimum": 0,
+                        "description": "Wall-clock budget for the command. Omit for the default budget on common searches, or use 0 when the task requires letting the search finish. On timeout the tool returns status 124, timed_out: true, and partial output. Omit when handing off the terminal."
                     }
                 },
                 "required": ["command"],
@@ -173,8 +173,8 @@ pub fn call(name: &str, args: &Value, reply: Reply<ToolReply>) -> Result<Option<
                 let timeout = match args.get("timeout_seconds") {
                     None | Some(Value::Null) => None,
                     Some(value) => {
-                        let Some(seconds) = value.as_u64().filter(|&seconds| seconds > 0) else {
-                            reply(Err("timeout_seconds must be a positive integer".into()))?;
+                        let Some(seconds) = value.as_u64() else {
+                            reply(Err("timeout_seconds must be a nonnegative integer".into()))?;
                             return Ok(None);
                         };
                         Some(Duration::from_secs(seconds))

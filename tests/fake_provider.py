@@ -164,6 +164,17 @@ def work(tools):
         builtin = tools.result(21)
         assert builtin["exit_status"] == 124 and builtin["timed_out"], builtin
         command = "pwd"
+    elif CASE == "automatic-search-timeout":
+        Path("voucher-audit").mkdir()
+        os.mkfifo("waiting-content")
+        tools.call(20, "run_shell", command="find . -maxdepth 4 -iname '*voucher*'; echo ---; "
+                   "grep -rli --devices=read voucher --include='*' -l . 2>/dev/null | head -20")
+        partial = tools.result(20)
+        assert partial["exit_status"] == 124 and partial["timed_out"], partial
+        assert "./voucher-audit\n" in partial["output"], partial
+        tools.call(21, "run_shell", command="cd -- voucher-audit")
+        assert tools.result(21)["exit_status"] == 0
+        command = "pwd"
     elif CASE == "job-cancel":
         tools.call(
             20, "run_shell",

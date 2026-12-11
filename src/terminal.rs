@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -360,6 +362,29 @@ impl Shell {
         Ok(())
     }
 
+    pub fn foreground_search(&self) -> io::Result<Option<libc::pid_t>> {
+        let Some(pid) = self.foreground_job()? else {
+            return Ok(None);
+        };
+        let Ok(command) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return Ok(None);
+        };
+        Ok(is_search(&command).then_some(pid))
+    }
+
+    pub fn signal_foreground_search(
+        &self,
+        pid: libc::pid_t,
+        signal: libc::c_int,
+    ) -> io::Result<bool> {
+        if self.foreground_search()? != Some(pid) {
+            return Ok(false);
+        }
+        // Signal the search process alone. Readers such as head can drain the pipe and exit.
+        signal_command(pid, signal)?;
+        Ok(true)
+    }
+
     pub fn queue_keys(&mut self, keys: &[u8]) {
         self.pty.queue_keys(keys);
     }
@@ -551,10 +576,45 @@ fn check(value: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 fn signal_command(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: target is Bash's PID or the negated foreground process group of its private PTY.
+    // SAFETY: target identifies Bash, its foreground group, or the foreground search process.
     match check(unsafe { libc::kill(target, signal) }) {
         Ok(_) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+fn is_search(command: &[u8]) -> bool {
+    let mut args = command.split(|&byte| byte == 0);
+    let Some(program) = args
+        .next()
+        .and_then(|word| Path::new(OsStr::from_bytes(word)).file_name())
+    else {
+        return false;
+    };
+    match program.as_bytes() {
+        b"find" => !args.any(|arg| {
+            matches!(
+                arg,
+                b"-delete"
+                    | b"-exec"
+                    | b"-execdir"
+                    | b"-ok"
+                    | b"-okdir"
+                    | b"-fprint"
+                    | b"-fprint0"
+                    | b"-fprintf"
+                    | b"-fls"
+            )
+        }),
+        b"rg" => true,
+        b"grep" | b"egrep" | b"fgrep" => args.take_while(|&arg| arg != b"--").any(|arg| {
+            matches!(arg, b"--recursive" | b"--dereference-recursive")
+                || arg.strip_prefix(b"-").is_some_and(|flags| {
+                    !flags.starts_with(b"-")
+                        && flags.iter().any(|&flag| matches!(flag, b'r' | b'R'))
+                })
+        }),
+        _ => false,
     }
 }

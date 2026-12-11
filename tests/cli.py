@@ -470,6 +470,16 @@ class Cli(unittest.TestCase):
         self.assertEqual(terminal.output.count(b"[ai] Command timed out"), 2)
         self.assertIn(["gpt", "shell-output", str(terminal.directory / "subdir") + "\n"], self.log())
 
+    def test_recursive_search_is_bounded_when_timeout_is_omitted(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "locate voucher files",
+                                 case="automatic-search-timeout", bash_integration=True)
+        candidate = terminal.wait(b"./voucher-audit\r\n")
+        terminal.wait(b"[ai] Search timed out after 15s", after=candidate, timeout=22)
+        target = terminal.directory / "voucher-audit"
+        terminal.wait(f"SAME_BASH={target}\r\n".encode())
+        terminal.finish()
+        self.assertIn(["gpt", "shell-output", str(target) + "\n"], self.log())
+
     def test_cancellation_restores_terminal_and_kills_jobs(self):
         terminal = self.terminal("--provider", "gemini", "-p", "wait for my answer", case="waiting-cancel")
         terminal.wait(AGENT_INPUT)

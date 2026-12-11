@@ -18,6 +18,8 @@ const CANCEL: u8 = 0x03;
 const CAPTURE_LIMIT: usize = 64 * 1024;
 const COMMAND_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const COMMAND_INTERRUPT_GRACE: Duration = Duration::from_secs(1);
+const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const SEARCH_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn run(provider: Provider, mode: Mode, options: LocalOptions) -> Result<u8> {
     let start = || match (provider, mode) {
@@ -199,9 +201,57 @@ struct Running {
     truncated: bool,
     return_to_shell: bool,
     timeout: Option<Duration>,
+    search: Option<SearchWatch>,
     timed_out: bool,
-    interrupt: Option<(libc::pid_t, Instant)>,
+    interrupt: Option<(Interrupted, Instant)>,
     next_progress: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum Interrupted {
+    Job(libc::pid_t),
+    Search(libc::pid_t),
+}
+
+#[derive(Default)]
+struct SearchWatch {
+    next_check: Duration,
+    current: Option<SearchProcess>,
+}
+
+struct SearchProcess {
+    pid: libc::pid_t,
+    started: Duration,
+    interrupted: bool,
+}
+
+impl SearchWatch {
+    fn expired(&mut self, shell: &Shell, elapsed: Duration) -> Result<Option<libc::pid_t>> {
+        if elapsed < self.next_check {
+            return Ok(None);
+        }
+        self.next_check = elapsed + SEARCH_CHECK_INTERVAL;
+        let Some(pid) = shell
+            .foreground_search()
+            .context("Checking the foreground search")?
+        else {
+            self.current = None;
+            return Ok(None);
+        };
+        let search = match &mut self.current {
+            Some(search) if search.pid == pid => search,
+            current => current.insert(SearchProcess {
+                pid,
+                started: elapsed,
+                interrupted: false,
+            }),
+        };
+        if !search.interrupted && elapsed - search.started >= DEFAULT_SEARCH_TIMEOUT {
+            search.interrupted = true;
+            return Ok(Some(pid));
+        }
+        Ok(None)
+    }
 }
 
 impl Running {
@@ -440,26 +490,54 @@ impl<'a> Screen<'a> {
         };
         let now = Instant::now();
         let elapsed = now.duration_since(started);
-        if let Some((group, deadline)) = running.interrupt
+        if let Some((target, deadline)) = running.interrupt
             && now >= deadline
         {
-            self.shell
-                .kill_foreground_job(group)
-                .context("Stopping the timed-out command")?;
+            match target {
+                Interrupted::Job(group) => self.shell.kill_foreground_job(group),
+                Interrupted::Search(pid) => self
+                    .shell
+                    .signal_foreground_search(pid, libc::SIGKILL)
+                    .map(|_| ()),
+            }
+            .context("Stopping the timed-out command")?;
             running.interrupt = None;
         }
-        if !running.timed_out && running.timeout.is_some_and(|timeout| elapsed >= timeout) {
+        let notice = if !running.timed_out
+            && running
+                .timeout
+                .is_some_and(|timeout| !timeout.is_zero() && elapsed >= timeout)
+        {
             let job = self
                 .shell
                 .interrupt_command()
                 .context("Interrupting the timed-out command")?;
-            running.timed_out = true;
-            running.interrupt = job.map(|group| (group, now + COMMAND_INTERRUPT_GRACE));
-            running.next_progress = elapsed + COMMAND_PROGRESS_INTERVAL;
-            self.note(&format!(
+            running.interrupt =
+                job.map(|group| (Interrupted::Job(group), now + COMMAND_INTERRUPT_GRACE));
+            Some(format!(
                 "[ai] Command timed out after {}s",
                 elapsed.as_secs()
-            ))?;
+            ))
+        } else if !self.manual
+            && let Some(search) = &mut running.search
+            && let Some(pid) = search.expired(&self.shell, elapsed)?
+            && self
+                .shell
+                .signal_foreground_search(pid, libc::SIGINT)
+                .context("Interrupting the timed-out search")?
+        {
+            running.interrupt = Some((Interrupted::Search(pid), now + COMMAND_INTERRUPT_GRACE));
+            Some(format!(
+                "[ai] Search timed out after {}s",
+                DEFAULT_SEARCH_TIMEOUT.as_secs()
+            ))
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
+            running.timed_out = true;
+            running.next_progress = elapsed + COMMAND_PROGRESS_INTERVAL;
+            self.note(&notice)?;
         } else if !self.manual
             && self.questions.is_empty()
             && !self.terminal.in_alternate_screen()
@@ -548,6 +626,7 @@ impl<'a> Screen<'a> {
                 truncated: false,
                 return_to_shell: command.return_to_shell,
                 timeout: command.timeout,
+                search: command.timeout.is_none().then(SearchWatch::default),
                 timed_out: false,
                 interrupt: None,
                 next_progress: COMMAND_PROGRESS_INTERVAL,
