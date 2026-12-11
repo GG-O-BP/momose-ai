@@ -16,6 +16,8 @@ use crate::tools::{Answers, Bridge, Question, Reply, ShellCommand, ShellResult, 
 const SWITCH: u8 = 0x1d;
 const CANCEL: u8 = 0x03;
 const CAPTURE_LIMIT: usize = 64 * 1024;
+const COMMAND_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+const COMMAND_INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 pub fn run(provider: Provider, mode: Mode, options: LocalOptions) -> Result<u8> {
     let start = || match (provider, mode) {
@@ -84,6 +86,7 @@ fn execute(
             let _ = backend.finish();
             return Ok(0);
         }
+        screen.check_running_command()?;
         for event in receive.try_iter().take(128) {
             let action = match event {
                 Event::Message(message) => backend.message(message)?,
@@ -114,6 +117,7 @@ fn execute(
                     reply(ShellResult {
                         status: 1,
                         output: "Load the Bash integration in the calling shell with source <(command ai shell-init).".into(),
+                        timed_out: false,
                     })?;
                 }
                 Action::Work(work) => screen.work(work)?,
@@ -191,14 +195,19 @@ struct Screen<'a> {
 struct Running {
     reply: Reply<ShellResult>,
     output: Vec<u8>,
-    started: bool,
+    started: Option<Instant>,
     truncated: bool,
     return_to_shell: bool,
+    timeout: Option<Duration>,
+    timed_out: bool,
+    interrupt: Option<(libc::pid_t, Instant)>,
+    next_progress: Duration,
 }
 
 impl Running {
     fn capture(&mut self, bytes: &[u8]) {
-        if self.started {
+        if let Some(started) = self.started {
+            self.next_progress = started.elapsed() + COMMAND_PROGRESS_INTERVAL;
             let available = CAPTURE_LIMIT - self.output.len();
             self.output
                 .extend_from_slice(&bytes[..available.min(bytes.len())]);
@@ -211,7 +220,11 @@ impl Running {
         if self.truncated {
             output.push_str("\n[ai] Output truncated after 64 KiB");
         }
-        (self.reply)(ShellResult { status, output })
+        (self.reply)(ShellResult {
+            status: if self.timed_out { 124 } else { status },
+            output,
+            timed_out: self.timed_out,
+        })
     }
 }
 
@@ -391,7 +404,7 @@ impl<'a> Screen<'a> {
                 ShellEvent::CommandStarted => {
                     self.shell_busy = true;
                     if let Some(running) = &mut self.running {
-                        running.started = true;
+                        running.started.get_or_insert_with(Instant::now);
                     }
                 }
                 ShellEvent::Prompt(status) => {
@@ -401,6 +414,7 @@ impl<'a> Screen<'a> {
                     if let Some(running) = self.running.take() {
                         let return_to_shell = allow_return_to_shell
                             && running.return_to_shell
+                            && !running.timed_out
                             && status == 0
                             && self.commands.is_empty()
                             && self.questions.is_empty()
@@ -415,6 +429,49 @@ impl<'a> Screen<'a> {
             }
         }
         Ok(false)
+    }
+
+    fn check_running_command(&mut self) -> Result<()> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        let Some(started) = running.started else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(started);
+        if let Some((group, deadline)) = running.interrupt
+            && now >= deadline
+        {
+            self.shell
+                .kill_foreground_job(group)
+                .context("Stopping the timed-out command")?;
+            running.interrupt = None;
+        }
+        if !running.timed_out && running.timeout.is_some_and(|timeout| elapsed >= timeout) {
+            let job = self
+                .shell
+                .interrupt_command()
+                .context("Interrupting the timed-out command")?;
+            running.timed_out = true;
+            running.interrupt = job.map(|group| (group, now + COMMAND_INTERRUPT_GRACE));
+            running.next_progress = elapsed + COMMAND_PROGRESS_INTERVAL;
+            self.note(&format!(
+                "[ai] Command timed out after {}s",
+                elapsed.as_secs()
+            ))?;
+        } else if !self.manual
+            && self.questions.is_empty()
+            && !self.terminal.in_alternate_screen()
+            && elapsed >= running.next_progress
+        {
+            running.next_progress = elapsed + COMMAND_PROGRESS_INTERVAL;
+            self.note(&format!(
+                "[ai] Command still running ({}s)",
+                elapsed.as_secs()
+            ))?;
+        }
+        Ok(())
     }
 
     fn work(&mut self, work: Work) -> Result<()> {
@@ -487,9 +544,13 @@ impl<'a> Screen<'a> {
             self.running = Some(Running {
                 reply,
                 output: Vec::new(),
-                started: false,
+                started: None,
                 truncated: false,
                 return_to_shell: command.return_to_shell,
+                timeout: command.timeout,
+                timed_out: false,
+                interrupt: None,
+                next_progress: COMMAND_PROGRESS_INTERVAL,
             });
         }
 

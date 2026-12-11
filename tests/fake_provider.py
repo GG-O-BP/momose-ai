@@ -153,6 +153,17 @@ def work(tools):
         tools.call(19, "run_shell", command="cd subdir\nexport MOMOSE_TEST_WORD='hello world'")
         assert tools.result(19)["exit_status"] == 0
         command = "printf '%s=%s\\n' \"$PWD\" \"$MOMOSE_TEST_WORD\"; false"
+    elif CASE == "search-timeout":
+        tools.call(20, "run_shell", timeout_seconds=1,
+                   command='cd subdir && printf "SEARCH_PARTIAL\\n"; '
+                           'bash -c \'trap "" INT; exec sleep 30\' | cat')
+        partial = tools.result(20)
+        assert partial["exit_status"] == 124 and partial["timed_out"], partial
+        assert "SEARCH_PARTIAL\n" in partial["output"], partial
+        tools.call(21, "run_shell", command="read -r unused", timeout_seconds=1)
+        builtin = tools.result(21)
+        assert builtin["exit_status"] == 124 and builtin["timed_out"], builtin
+        command = "pwd"
     elif CASE == "job-cancel":
         tools.call(
             20, "run_shell",

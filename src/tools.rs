@@ -3,6 +3,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -16,6 +17,15 @@ pub const GUIDANCE: &str = concat!(
     "run that foreground command with handoff_terminal set to true. The user takes over ",
     "immediately and returns to their original shell as soon as the program exits. ",
     "The shell is persistent, so its directory and environment carry over. ",
+    "Honor the task's requested search scope. Otherwise start with names in the current project ",
+    "or a relevant workspace. For a location request, try a shallow directory-name search such as ",
+    "find . -maxdepth 4 -type d ",
+    "before searching file contents. Check candidate contents with rg if available, or with git grep ",
+    "or grep over the relevant paths. Widen the search as needed, including the home directory or / ",
+    "when the task requires that scope. Use timeout_seconds to give exploratory commands a time budget, ",
+    "such as 15 seconds for a first pass. An output limit such as head does not bound search time. ",
+    "If a search times out, use its partial ",
+    "output to choose the next scope and time budget. ",
     "When the user's prompt only asks to move to a directory, locate it if needed, then ",
     "enter only the cd command with return_to_shell set to true. The Bash prompt shows ",
     "the new directory and the user resumes typing there immediately. ",
@@ -92,12 +102,14 @@ pub type ToolReply = std::result::Result<Value, String>;
 pub struct ShellResult {
     pub status: i32,
     pub output: String,
+    pub timed_out: bool,
 }
 
 pub struct ShellCommand {
     pub text: String,
     pub return_to_shell: bool,
     pub handoff_terminal: bool,
+    pub timeout: Option<Duration>,
 }
 
 pub enum Work {
@@ -121,6 +133,11 @@ pub fn definitions() -> [Value; 2] {
                     "handoff_terminal": {
                         "type": "boolean",
                         "description": "For a prompt that only asks to open SSH or another interactive program for the user, set this to true. Hands input to the program at launch and returns directly to the original shell when it exits."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional wall-clock time budget for the running command. Useful for exploratory searches. On timeout the tool returns status 124, timed_out: true, and partial output. Omit when handing off the terminal."
                     }
                 },
                 "required": ["command"],
@@ -153,16 +170,30 @@ pub fn call(name: &str, args: &Value, reply: Reply<ToolReply>) -> Result<Option<
                     .chars()
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
             {
+                let timeout = match args.get("timeout_seconds") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let Some(seconds) = value.as_u64().filter(|&seconds| seconds > 0) else {
+                            reply(Err("timeout_seconds must be a positive integer".into()))?;
+                            return Ok(None);
+                        };
+                        Some(Duration::from_secs(seconds))
+                    }
+                };
                 return Ok(Some(Work::Shell(
                     ShellCommand {
                         text: command.into(),
                         return_to_shell: args["return_to_shell"] == true,
                         handoff_terminal: args["handoff_terminal"] == true,
+                        timeout,
                     },
                     Box::new(move |result| {
-                        reply(Ok(
-                            json!({"exit_status": result.status, "output": result.output}),
-                        ))
+                        let mut value =
+                            json!({"exit_status": result.status, "output": result.output});
+                        if result.timed_out {
+                            value["timed_out"] = json!(true);
+                        }
+                        reply(Ok(value))
                     }),
                 )));
             }

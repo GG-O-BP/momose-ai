@@ -152,6 +152,10 @@ impl Terminal {
         Ok(())
     }
 
+    pub fn in_alternate_screen(&self) -> bool {
+        self.active_private_modes.contains(&1049)
+    }
+
     pub fn text(&mut self, text: &str) -> io::Result<()> {
         let mut display = String::with_capacity(text.len());
         for ch in text.chars() {
@@ -333,6 +337,27 @@ impl Shell {
 
     pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
         self.pty.exit_status()
+    }
+
+    fn foreground_job(&self) -> io::Result<Option<libc::pid_t>> {
+        // SAFETY: the PTY master is open and refers to this Bash session's terminal.
+        let group = check(unsafe { libc::tcgetpgrp(self.pty.master.as_raw_fd()) })?;
+        Ok((group > 1 && group != self.pty.child.session).then_some(group))
+    }
+
+    pub fn interrupt_command(&self) -> io::Result<Option<libc::pid_t>> {
+        let job = self.foreground_job()?;
+        // Builtins run in Bash itself. Its interactive SIGINT handling returns to the prompt.
+        let target = job.map_or(self.pty.child.session, |group| -group);
+        signal_command(target, libc::SIGINT)?;
+        Ok(job)
+    }
+
+    pub fn kill_foreground_job(&self, group: libc::pid_t) -> io::Result<()> {
+        if self.foreground_job()? == Some(group) {
+            signal_command(-group, libc::SIGKILL)?;
+        }
+        Ok(())
     }
 
     pub fn queue_keys(&mut self, keys: &[u8]) {
@@ -522,5 +547,14 @@ fn check(value: libc::c_int) -> io::Result<libc::c_int> {
         Err(io::Error::last_os_error())
     } else {
         Ok(value)
+    }
+}
+
+fn signal_command(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: target is Bash's PID or the negated foreground process group of its private PTY.
+    match check(unsafe { libc::kill(target, signal) }) {
+        Ok(_) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
     }
 }

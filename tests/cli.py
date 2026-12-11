@@ -462,6 +462,14 @@ class Cli(unittest.TestCase):
         value = str(terminal.directory / "subdir") + "=hello world\n"
         self.assertIn(["claude", "shell-output", value], self.log())
 
+    def test_command_timeout_preserves_output_and_the_bash_session(self):
+        terminal = self.terminal("--provider", "gpt", "-p", "search", case="search-timeout")
+        partial = terminal.wait(b"\rSEARCH_PARTIAL\r\n")
+        terminal.wait(b"[ai] Command timed out after 1s", after=partial)
+        terminal.finish()
+        self.assertEqual(terminal.output.count(b"[ai] Command timed out"), 2)
+        self.assertIn(["gpt", "shell-output", str(terminal.directory / "subdir") + "\n"], self.log())
+
     def test_cancellation_restores_terminal_and_kills_jobs(self):
         terminal = self.terminal("--provider", "gemini", "-p", "wait for my answer", case="waiting-cancel")
         terminal.wait(AGENT_INPUT)
