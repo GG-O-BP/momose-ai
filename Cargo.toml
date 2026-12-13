@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Run AI coding agents in a live Linux terminal"
 repository = "https://github.com/GG-O-BP/momose-ai"
+license = "MIT"
 
 [[bin]]
 name = "ai"
