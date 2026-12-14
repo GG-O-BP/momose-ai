@@ -286,7 +286,7 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn spawn(tty: &Terminal, runtime: &Path) -> Result<Self> {
+    pub fn spawn(tty: &Terminal, runtime: &Path, auto_sudo: bool) -> Result<Self> {
         let nonce = runtime
             .file_name()
             .and_then(|name| name.to_str())
@@ -308,13 +308,18 @@ impl Shell {
             ),
         )?;
         let prompt = std::env::var_os(BASH_PROMPT).unwrap_or_else(|| r"\u@\h:\w\$ ".into());
+        let mut command = if auto_sudo {
+            let mut launcher = Command::new("/proc/self/exe");
+            launcher.arg("__momose_sudo_bash").arg(rc);
+            launcher
+        } else {
+            let mut bash = Command::new("bash");
+            bash.arg("--noprofile").arg("--rcfile").arg(rc).arg("-i");
+            bash
+        };
         let pty = Pty::spawn(
             tty,
-            Command::new("bash")
-                .arg("--noprofile")
-                .arg("--rcfile")
-                .arg(rc)
-                .arg("-i")
+            command
                 .env("INPUTRC", "/dev/null")
                 .env(BASH_PROMPT, prompt)
                 .env_remove(CWD_REPLY)

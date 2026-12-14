@@ -13,6 +13,8 @@ use crate::provider::Event;
 pub const GUIDANCE: &str = concat!(
     "Start terminal tasks with the first necessary run_shell call. ",
     "Use run_shell for every shell command in the user's live Bash terminal. ",
+    "Use ordinary sudo for authorized administrator tasks. Never request, store, ",
+    "or supply a sudo password or change the user's ai sudo settings. ",
     "When a prompt only asks to connect over SSH or open an interactive program for the user, ",
     "run that foreground command with handoff_terminal set to true. The user takes over ",
     "immediately and returns to their original shell as soon as the program exits. ",

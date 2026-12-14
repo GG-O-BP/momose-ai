@@ -1,3 +1,4 @@
+import ctypes
 import errno
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -120,6 +121,15 @@ class Terminal:
 
 class Cli(unittest.TestCase):
     def setUp(self):
+        # Never write test credentials to the developer's login keyring.
+        try:
+            keys = ctypes.CDLL("libkeyutils.so.1")
+        except OSError:
+            keys = None
+        if keys is not None and keys.keyctl_join_session_keyring(None) < 0:
+            keys = None
+        if self._testMethodName.startswith("test_sudo_") and keys is None:
+            self.skipTest("Cannot create a private test keyring")
         temp = tempfile.TemporaryDirectory(prefix="momose-pty-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -182,6 +192,7 @@ class Cli(unittest.TestCase):
         self.assertIn("Hello, Rust!", self.invoke("hello", "Rust").stdout)
         self.assertIn("Usage: ai hello", self.invoke("help", "hello").stdout)
         self.assertIn("login", self.invoke("auth", "--help").stdout)
+        self.assertIn("enable", self.invoke("help", "sudo").stdout)
         self.assertIn("--prompt", self.invoke("--help").stdout)
         self.assertIn("builtin cd", self.invoke("shell-init").stdout)
         self.assertIn("0.1.0", self.invoke("--version").stdout)
@@ -190,10 +201,82 @@ class Cli(unittest.TestCase):
             ("--provider", "unknown", "-p", "test"), ("auth", "login", "unknown"),
             ("auth", "login", "gpt", "-p", "test"), ("hello", "-p", "test"),
             ("--provider", "gpt"), ("-p", "one", "--prompt", "two"),
+            ("sudo", "set", "extra"), ("sudo", "enable", "--yes"),
         ]:
             with self.subTest(args=args):
                 self.assertIn("Usage: ai", self.invoke(*args, code=2).stderr)
         self.assertEqual(self.log(), [])
+
+    def sudo_prompt(self, action):
+        terminal = self.terminal("sudo", action)
+        end = terminal.wait("경고 / WARNING".encode())
+        terminal.wait("기본값 취소] > ".encode(), after=end)
+        self.assertIn("관리자 권한".encode(), terminal.output)
+        self.assertNotIn(AGENT_INPUT, terminal.output)
+        return terminal
+
+    def set_password(self, password, confirmation=None):
+        terminal = self.sudo_prompt("set")
+        terminal.send(b"yes\r")
+        terminal.wait("sudo 비밀번호 > ".encode())
+        terminal.send(password + b"\r")
+        terminal.wait("비밀번호 확인 > ".encode())
+        terminal.send((password if confirmation is None else confirmation) + b"\r")
+        terminal.finish(0 if confirmation is None else 1)
+        self.assertNotIn(password, terminal.output)
+        terminal.close()
+
+    def test_sudo_confirmation_and_cancellation(self):
+        for action in ("set", "enable"):
+            terminal = self.sudo_prompt(action)
+            terminal.send(b"\r")
+            terminal.finish(1)
+            terminal.close()
+        terminal = self.sudo_prompt("set")
+        terminal.send(b"yes\r")
+        terminal.wait("sudo 비밀번호 > ".encode())
+        terminal.send(b"discarded-input\x03")
+        terminal.finish(130)
+        self.assertNotIn(b"discarded-input", terminal.output)
+        terminal.close()
+        self.set_password(b"test-mismatch", b"different")
+        terminal = self.sudo_prompt("enable")
+        terminal.send(b"yes\r")
+        terminal.finish(1)
+        self.assertIn(b"ai sudo set", terminal.output)
+        self.assertIn("password unset", self.invoke("sudo", "status").stdout)
+        self.assertEqual(self.log(), [])
+
+    def test_sudo_settings_and_keyring_isolation(self):
+        def status():
+            return self.invoke("sudo", "status").stdout
+
+        secret = "dummy '$! 한글".encode()
+        self.set_password(secret)
+        self.assertIn("disabled (password set)", status())
+        terminal = self.terminal("--provider", "gpt", "-p", "check", case="sudo-isolation")
+        terminal.finish()
+        self.assertNotIn(secret, terminal.output)
+        self.assertIn(["gpt", "shell-output", "Automatic sudo disabled (password unset)\n"], self.log())
+        terminal.close()
+
+        # Do not run an enabled session against the host's real sudo.
+        for change in ("replace", "disable"):
+            terminal = self.sudo_prompt("enable")
+            terminal.send(b"yes\r")
+            terminal.finish()
+            terminal.close()
+            self.assertIn("enabled (password set)", status())
+            if change == "replace":
+                self.set_password(b"replacement-credential")
+            else:
+                self.invoke("sudo", "disable")
+            self.assertIn("disabled (password set)", status())
+        self.invoke("sudo", "clear")
+        self.assertIn("disabled (password unset)", status())
+        for path in self.root.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                self.assertNotIn(secret, path.read_bytes())
 
     def test_auth_all_providers_and_default_selection(self):
         for provider in ("claude", "gpt", "gemini", "grok"):

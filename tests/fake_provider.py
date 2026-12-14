@@ -149,6 +149,9 @@ def work(tools):
         answer = message["result"]["answers"]["location"]["answers"][0]
         log("agent-answer", answer)
         command = f"printf '%s\\n' {shlex.quote(answer)}"
+    elif CASE == "sudo-isolation":
+        assert "password unset" in subprocess.check_output(["ai", "sudo", "status"], text=True)
+        command = "ai sudo status"
     elif CASE == "persistent":
         tools.call(19, "run_shell", command="cd subdir\nexport MOMOSE_TEST_WORD='hello world'")
         assert tools.result(19)["exit_status"] == 0

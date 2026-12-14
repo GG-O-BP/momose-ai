@@ -10,6 +10,7 @@ use signal_hook::iterator::Signals;
 use crate::config::{self, LocalOptions};
 use crate::provider::{Action, Backend, Event, Local, Mode, Provider};
 use crate::shell_integration::{open_reply, reply_directory};
+use crate::sudo;
 use crate::terminal::{Shell, ShellEvent, Terminal};
 use crate::tools::{Answers, Bridge, Question, Reply, ShellCommand, ShellResult, Work};
 
@@ -63,8 +64,37 @@ fn execute(
             "[ai] {provider} {label}  •  Ctrl+] switch input  •  Ctrl+C cancel"
         ))?;
     }
-    let shell = Shell::spawn(&terminal, runtime.path())?;
+    let auto_sudo = sudo::activation()?;
+    if auto_sudo.is_some() {
+        terminal
+            .line("[ai] 자동 sudo 활성화됨 • 관리자 명령이 별도 승인 없이 실행될 수 있습니다.")?;
+    } else {
+        sudo::isolate()?;
+    }
+    let shell = Shell::spawn(&terminal, runtime.path(), auto_sudo.is_some())?;
     let mut screen = Screen::new(&mut terminal, shell);
+    if let Some(active) = auto_sudo {
+        // Wait for the first Bash prompt before handing control to a provider.
+        // On authentication failure no prompt, tool call or API request is sent.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !screen.shell_ready {
+            if let Some(status) = screen.poll_signals(&mut signals)? {
+                return Ok(status);
+            }
+            if let Err(error) = screen.shell_events(false) {
+                active.disable()?;
+                return Err(error).context("Automatic sudo startup failed and was disabled");
+            }
+            if Instant::now() >= deadline {
+                active.disable()?;
+                bail!("Automatic sudo startup timed out and was disabled");
+            }
+            if !screen.shell_ready && !screen.read_keys()? {
+                return Ok(130);
+            }
+        }
+        sudo::isolate()?;
+    }
     let (send, receive) = mpsc::channel();
     let mut backend = start(&cwd, &bridge, &send)?;
     let executable = provider.executable().unwrap_or("local model server");

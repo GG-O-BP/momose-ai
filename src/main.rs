@@ -5,6 +5,7 @@ mod config;
 mod provider;
 mod session;
 mod shell_integration;
+mod sudo;
 mod terminal;
 mod tools;
 
@@ -19,6 +20,7 @@ const USAGE: &str = "Usage: ai [--provider PROVIDER] (-p PROMPT | -g GOAL)
        ai [--provider local] [--base-url URL] [--model MODEL] -p PROMPT
        ai auth (login | logout) PROVIDER
        ai default [PROVIDER]
+       ai sudo (set | enable | disable | status | clear)
        ai shell-init
        ai hello [NAME]
        ai help [COMMAND]
@@ -29,6 +31,7 @@ enum Command {
     Help { command: Option<String> },
     Auth(Auth, Provider),
     Default(Option<Provider>),
+    Sudo(sudo::Action),
     ShellInit,
     Run(Option<Provider>, Mode, LocalOptions),
 }
@@ -48,10 +51,10 @@ fn cli() -> OptionParser<Command> {
             |command| {
                 matches!(
                     command.as_str(),
-                    "hello" | "help" | "auth" | "default" | "shell-init"
+                    "hello" | "help" | "auth" | "default" | "sudo" | "shell-init"
                 )
             },
-            "Expected 'hello', 'help', 'auth', 'default' or 'shell-init'",
+            "Expected 'hello', 'help', 'auth', 'default', 'sudo' or 'shell-init'",
         )
         .optional();
     let help = construct!(Command::Help { command })
@@ -88,6 +91,7 @@ fn cli() -> OptionParser<Command> {
         .to_options()
         .descr("Show or change the default provider")
         .command("default");
+    let sudo = sudo::parser().map(Command::Sudo);
     let shell_init = pure(())
         .map(|()| Command::ShellInit)
         .to_options()
@@ -125,7 +129,7 @@ fn cli() -> OptionParser<Command> {
     let mode = construct!([prompt, goal]);
     let run = construct!(Command::Run(provider, mode, local));
 
-    construct!([hello, help, auth, default, shell_init, run])
+    construct!([hello, help, auth, default, sudo, shell_init, run])
         .to_options()
         .descr(env!("CARGO_PKG_DESCRIPTION"))
         .version(env!("CARGO_PKG_VERSION"))
@@ -153,6 +157,7 @@ fn main() -> ExitCode {
         [internal, socket] if *internal == "__momose_mcp" => {
             tools::serve_mcp(socket.as_ref()).map(|()| 0)
         }
+        [internal, rc] if *internal == "__momose_sudo_bash" => sudo::start_bash(rc.as_ref()),
         _ => match parsed(&args) {
             Ok(Command::Hello { name }) => {
                 println!("Hello, {name}!");
@@ -163,11 +168,13 @@ fn main() -> ExitCode {
                 args.push(OsStr::new("--help"));
                 Ok(parsed(&args).err().unwrap_or(0))
             }
-            Ok(Command::Auth(action, provider)) => provider.authenticate(action).and_then(|()| {
+            Ok(Command::Auth(action, provider)) => sudo::isolate().and_then(|()| {
+                provider.authenticate(action)?;
                 config::update(provider, action)?;
                 println!("{} {}", provider, action.past_tense());
                 Ok(0)
             }),
+            Ok(Command::Sudo(action)) => sudo::manage(action),
             Ok(Command::Default(Some(provider))) => config::set_default(provider).map(|()| {
                 println!("{provider}");
                 0
